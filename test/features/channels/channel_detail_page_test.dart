@@ -18259,6 +18259,7 @@ void main() {
           channel: _testChannel.copyWith(
             description:
                 'Runbook https://example.com/runbook and [docs](https://example.org/docs)'
+                ' or [Diagram](https://example.org/diagram.png), **escalate**'
                 ' ![diagram](https://example.com/diagram.png)\n'
                 '```\none\ntwo\nthree\nfour\n```',
           ),
@@ -18281,10 +18282,19 @@ void main() {
       );
       expect(paragraph.maxLines, 3);
       expect(paragraph.overflow, TextOverflow.ellipsis);
+      final bold = <String>[];
+      paragraph.text.visitChildren((span) {
+        if (span is TextSpan && span.style?.fontWeight == FontWeight.w600) {
+          bold.add(span.text ?? '');
+        }
+        return true;
+      });
+      expect(bold, ['escalate']);
 
       for (final (label, url) in [
         ('https://example.com/runbook', 'https://example.com/runbook'),
         ('docs', 'https://example.org/docs'),
+        ('Diagram', 'https://example.org/diagram.png'),
       ]) {
         opened.clear();
         await tester.tapAt(linkCenter(tester, label));
