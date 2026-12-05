@@ -28,6 +28,9 @@ class AppListCard extends StatelessWidget {
 
   const AppListCard.sheet({
     super.key,
+    this.labelOverArtwork = false,
+    this.outlined = false,
+    this.profileGlass = false,
     this.label,
     this.dividerIndent,
     this.clipBehavior = Clip.antiAlias,
@@ -115,6 +118,7 @@ class AppListCard extends StatelessWidget {
       clipBehavior: clipBehavior,
       child: AppListInset(
         horizontal: _inset,
+        sheetActions: sheetActions,
         iconColumnWidth: iconColumnWidth,
         child: Column(mainAxisSize: MainAxisSize.min, children: separated),
       ),
