@@ -71,8 +71,9 @@ abstract class ExtensionHost {
   /// active identity's relay.
   ///
   /// Cancelling the subscription closes the relay subscription. The stream
-  /// does not follow identity changes; resubscribe after [identityChanges]
-  /// emits.
+  /// survives reconnects, and ends when the active identity changes:
+  /// subscribe again after [identityChanges] emits. It emits an error when
+  /// there is no active identity or the relay refuses the subscription.
   Stream<ExtensionEvent> subscribe(List<ExtensionFilter> filters);
 
   /// Signs [event] with the active identity (the extension never sees keys),
@@ -93,7 +94,7 @@ class ExtensionIdentity {
   /// Public key, lowercase hex.
   final String pubkey;
 
-  /// The relay this identity's community uses.
+  /// The WebSocket URL of the relay this identity's community uses.
   final String relayUrl;
 
   @override
@@ -134,6 +135,10 @@ class ExtensionFilter {
 
   /// Unix seconds.
   final int? until;
+
+  /// Most stored events to return before live ones; `null` leaves it to the
+  /// relay. Omitted fields are omitted from the relay filter too, so a filter
+  /// without [kinds] matches every kind.
   final int? limit;
 }
 
