@@ -1,3 +1,5 @@
+import '../../shared/settings/follow_up_behavior.dart';
+import '../../shared/widgets/buzz_setting_menu.dart';
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 
@@ -19,8 +21,11 @@ import '../../shared/agents/watch_pairing_poc.dart';
 import '../../shared/auth/auth.dart';
 import '../../shared/identity_transfer/nsec_export_sheet.dart';
 import '../../shared/clipboard_utils.dart';
+import '../../shared/diagnostics/diagnostic_reporter.dart';
+import '../../shared/widgets/confirmation_dialog.dart';
 import '../../shared/hosted/hosted_environment.dart';
 import '../../shared/hosted/sign_out.dart';
+import '../../shared/push/push_bridge.dart';
 import '../../shared/push/push_relay_capability_provider.dart';
 import '../../shared/push/push_bootstrap.dart';
 import '../../shared/relay/relay.dart';
@@ -41,6 +46,7 @@ part 'settings_page/status_section.dart';
 part 'settings_page/connection_section.dart';
 part 'settings_page/notifications_section.dart';
 part 'settings_page/builderlab_account_section.dart';
+part 'settings_page/diagnostics_section.dart';
 part 'settings_page/watch_section.dart';
 
 Widget _emptyProfileEditPage(BuildContext context) => const SizedBox.shrink();
@@ -80,11 +86,19 @@ class SettingsPage extends HookConsumerWidget {
     final packageInfoFuture = useMemoized(() => PackageInfo.fromPlatform());
     final packageInfo = useFuture(packageInfoFuture);
     final strip = FoldGeometry.of(context).strip;
+    final portrait = hasIosPortraitHeader(context);
     final avatarFirst =
-        defaultTargetPlatform == TargetPlatform.iOS && strip != null;
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        strip != null &&
+        !portrait;
     final topSectionHeight = avatarFirst
         ? (usesConversationPanes(context, strip: strip) ? 0.0 : Grid.sm)
-        : frostedAppBarHeight(context, bottomHeight: Grid.xxs);
+        : frostedAppBarHeight(
+            context,
+            bottomHeight: Grid.xxs,
+            useNativeNavigation: !portrait,
+            alignWithStatusRegion: portrait,
+          );
 
     final wide = usesConversationPanes(context, strip: strip);
 
@@ -98,6 +112,7 @@ class SettingsPage extends HookConsumerWidget {
           onEditProfileDescription: onEditProfileDescription,
         ),
       ),
+      ('Follow-up behavior', const _FollowUpSetting()),
       if (_notificationsVisible(ref))
         ('Notifications', const _NotificationsSection()),
       (
@@ -174,6 +189,10 @@ class SettingsPage extends HookConsumerWidget {
             child: FrostedScaffold(
               useUtilitySurfaceTheme: true,
               appBar: FrostedAppBar(
+                useNativeNavigation: !portrait,
+                alignWithStatusRegion: portrait,
+                centerTitle: portrait,
+                title: portrait ? const Text('Settings') : null,
                 nativeTitle: avatarFirst ? '' : 'Settings',
                 railOnly: avatarFirst,
                 nativeLeading: IosNavigationAction(
@@ -241,6 +260,7 @@ class SettingsPage extends HookConsumerWidget {
                       onEditDisplayName: onEditDisplayName,
                       onEditProfileDescription: onEditProfileDescription,
                     ),
+                    const _FollowUpSetting(),
                     const _NotificationsSection(),
                     _ConnectionSection(
                       identityRecoveryPageBuilder: identityRecoveryPageBuilder,
@@ -248,6 +268,8 @@ class SettingsPage extends HookConsumerWidget {
                   ],
                   if (!wide && HostedEnvironment.enabled)
                     const _BuilderlabAccountSection(),
+                  if (ref.watch(diagnosticReporterProvider).reporting)
+                    const _DiagnosticsSection(),
                   if (!wide && kDebugMode) const _WatchSection(),
                   // Rarely needed, so it sits last.
                   AppListCard(
@@ -342,6 +364,33 @@ class _RowChevron extends StatelessWidget {
       BuzzIcons.chevronRight,
       size: 18,
       color: context.colors.onSurfaceVariant,
+    );
+  }
+}
+
+class _FollowUpSetting extends ConsumerWidget {
+  const _FollowUpSetting();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final queued = ref.watch(followUpBehavior);
+    return AppListCard(
+      verticalPadding: Grid.twelve,
+      children: [
+        BuzzSettingMenu<bool>(
+          controlKey: const ValueKey('follow-up-behavior'),
+          grouped: true,
+          enabled: true,
+          label: 'Follow-up behavior',
+          value: queued,
+          valueLabel: queued ? 'Queue' : 'Send immediately',
+          options: const [
+            BuzzSettingMenuOption(label: 'Send immediately', value: false),
+            BuzzSettingMenuOption(label: 'Queue', value: true),
+          ],
+          onSelected: ref.read(followUpBehavior.notifier).setQueued,
+        ),
+      ],
     );
   }
 }

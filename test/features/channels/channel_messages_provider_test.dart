@@ -2,15 +2,21 @@ import 'dart:async';
 import 'package:buzz/features/channels/me/me_messages_provider.dart';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart' hide test;
 import 'package:flutter_test/flutter_test.dart' as flutter_test show test;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:buzz/features/channels/channel_messages_provider.dart';
+import 'package:buzz/features/channels/channel_timeline_projection.dart';
 import 'package:buzz/features/channels/pending_local_messages_provider.dart';
+import 'package:buzz/features/channels/saved_channel_page.dart';
 import 'package:buzz/features/channels/thread_replies_provider.dart';
 import 'package:buzz/features/channels/timeline_message.dart';
+import 'package:buzz/shared/channels/saved_message_store.dart';
+import 'package:buzz/shared/crypto/event_signing.dart';
+import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
 import 'package:buzz/shared/relay/relay.dart';
 
 import '../../helpers/thread_ids.dart';
@@ -45,6 +51,700 @@ void test(String description, Future<void> Function() body) {
 }
 
 void main() {
+  group('coalesced live batches', () {
+    test(
+      'WebSocket fallback deleting the only reply drops the footer',
+      () async {
+        final relay = _RecordingRelaySessionNotifier();
+        final container = _buildContainer(relay);
+        addTearDown(container.dispose);
+        final provider = channelMessagesProvider(_channelId);
+        container.listen(provider, (_, _) {});
+        await relay.subscribed;
+        relay.completeHistory([_event(id: threadIdRoot, createdAt: 10)]);
+        await _pumpEventQueue();
+        final notifier = container.read(provider.notifier);
+        final reply = _event(
+          id: threadIdReplyZero,
+          createdAt: 20,
+          extraTags: const [
+            ['e', threadIdRoot, '', 'reply'],
+          ],
+        );
+        notifier.cacheCompleteThreadQuery(threadIdRoot, {}, [reply]);
+        expect(notifier.threadSummaries[threadIdRoot]?.descendantCount, 1);
+
+        relay.emit(
+          NostrEvent(
+            id: 'deletion',
+            pubkey: 'alice',
+            createdAt: 25,
+            kind: EventKind.deletion,
+            tags: const [
+              ['h', _channelId],
+              ['e', threadIdReplyZero],
+            ],
+            sig: '',
+            content: '',
+          ),
+        );
+        await Future<void>.microtask(() {});
+
+        final entries = buildMainTimelineEntries(
+          formatTimeline(container.read(provider).value!),
+          relaySummaries: notifier.threadSummaries,
+        );
+        expect(entries.single.summary?.replyCount, isNull);
+        expect(notifier.threadSummaries[threadIdRoot]?.descendantCount, 0);
+      },
+    );
+
+    test(
+      'WebSocket fallback recounts a same-batch summary over a stale reply',
+      () async {
+        final oldReply = _event(
+          id: indexedThreadId('stale-reply'),
+          createdAt: 20,
+          extraTags: const [
+            ['e', threadIdRoot, '', 'reply'],
+          ],
+        );
+        final newReply = _event(
+          id: indexedThreadId('fresh-reply'),
+          createdAt: 30,
+          extraTags: const [
+            ['e', threadIdRoot, '', 'reply'],
+          ],
+        );
+        final session = _RecordingRelaySessionNotifier(
+          queryResults: [
+            Exception('Channel-window read unavailable'),
+            <NostrEvent>[newReply],
+          ],
+          historyResults: [
+            [_event(id: threadIdRoot, createdAt: 10)],
+          ],
+        );
+        final container = _buildContainer(session);
+        addTearDown(container.dispose);
+        final messages = channelMessagesProvider(_channelId);
+        final projection = channelTimelineProjectionProvider((
+          channelId: _channelId,
+          personal: false,
+          allowPreview: false,
+        ));
+        container.listen(projection, (_, _) {});
+        await _pumpEventQueue();
+        session.emit(oldReply);
+        await _pumpEventQueue();
+
+        // The old reply was deleted out of band. The next summary describes
+        // only the new reply and arrives in the same flush as it.
+        session.emit(newReply);
+        session.emit(
+          _summary(rootId: threadIdRoot, replyCount: 1, createdAt: 31),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await _pumpEventQueue();
+
+        final timeline = container.read(projection);
+        final entry = buildMainTimelineEntries(
+          formatTimeline(timeline.messages.value!),
+          relaySummaries: timeline.summaries,
+        ).singleWhere((entry) => entry.message.id == threadIdRoot);
+        final recounts = session.queryFilters
+            .where((filter) => filter.extensions.containsKey('depth_limit'))
+            .length;
+        expect((entry.summary?.replyCount, recounts), (1, 1));
+        expect(
+          container.read(messages.notifier).cachedThreadReplyIds(threadIdRoot),
+          {newReply.id},
+        );
+      },
+    );
+
+    test(
+      'a broadcast reply and both summaries in one window batch recount once',
+      () async {
+        final broadcast = _event(
+          id: threadIdBroadcast,
+          createdAt: 20,
+          extraTags: const [
+            ['e', threadIdRoot, '', 'root'],
+            ['e', threadIdRoot, '', 'reply'],
+            ['broadcast', '1'],
+          ],
+        );
+        final relay = _RecordingRelaySessionNotifier(
+          queryResults: [
+            [_event(id: threadIdRoot, createdAt: 10), _bounds()],
+            [broadcast],
+          ],
+        );
+        final container = _buildContainer(relay);
+        addTearDown(container.dispose);
+        final provider = channelMessagesProvider(_channelId);
+        container.listen(provider, (_, _) {});
+        await _pumpEventQueue();
+
+        relay.emit(broadcast);
+        relay.emit(
+          _summary(
+            rootId: threadIdBroadcast,
+            replyCount: 1,
+            descendantCount: 0,
+            createdAt: 24,
+          ),
+        );
+        relay.emit(
+          _summary(
+            rootId: threadIdRoot,
+            replyCount: 1,
+            descendantCount: 1,
+            createdAt: 25,
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+
+        final notifier = container.read(provider.notifier);
+        final entries = buildMainTimelineEntries(
+          formatTimeline(container.read(provider).value!),
+          relaySummaries: notifier.threadSummaries,
+        );
+        expect(
+          entries
+              .singleWhere((entry) => entry.message.id == threadIdBroadcast)
+              .summary
+              ?.replyCount,
+          isNull,
+        );
+        expect(
+          relay.queryFilters.where(
+            (filter) => filter.extensions.containsKey('depth_limit'),
+          ),
+          hasLength(1),
+        );
+      },
+    );
+
+    test(
+      'an eviction at the channel cap keeps another root\'s footer',
+      () async {
+        final roots = [for (var i = 0; i < 10; i++) indexedThreadId('root-$i')];
+        final relay = _RecordingRelaySessionNotifier(
+          queryResults: [
+            [for (final id in roots) _event(id: id, createdAt: 10), _bounds()],
+          ],
+        );
+        final container = _buildContainer(relay);
+        addTearDown(container.dispose);
+        final provider = channelMessagesProvider(_channelId);
+        final projection = channelTimelineProjectionProvider((
+          channelId: _channelId,
+          personal: false,
+          allowPreview: false,
+        ));
+        container.listen(projection, (_, _) {});
+        await _pumpEventQueue();
+        final notifier = container.read(provider.notifier);
+        NostrEvent reply(int i, int root) => _event(
+          id: indexedThreadId('reply-$i'),
+          createdAt: 20 + i,
+          extraTags: [
+            ['e', roots[root], '', 'reply'],
+          ],
+        );
+        notifier.cacheConfirmedThreadReplies([
+          reply(0, 0),
+          for (var i = 1; i < 2048; i++) reply(i, 1 + (i % 9)),
+        ]);
+        int? footer() {
+          final data = container.read(projection);
+          return buildMainTimelineEntries(
+                formatTimeline(data.messages.value!),
+                relaySummaries: data.summaries,
+              )
+              .singleWhere((entry) => entry.message.id == roots[0])
+              .summary
+              ?.replyCount;
+        }
+
+        expect(footer(), 1);
+        relay.emit(reply(2048, 1));
+        await Future<void>.microtask(() {});
+
+        expect(notifier.cachedThreadReplyIds(roots[0]), isEmpty);
+        expect(notifier.threadSummaries[roots[0]]?.replyCount, 1);
+        expect(footer(), 1);
+      },
+    );
+
+    test(
+      'an own reply reaching the per-thread cap publishes its lower bound',
+      () async {
+        final relay = _RecordingRelaySessionNotifier(
+          queryResults: [
+            [_event(id: threadIdRoot, createdAt: 10), _bounds()],
+          ],
+        );
+        final container = _buildContainer(relay);
+        addTearDown(container.dispose);
+        final provider = channelMessagesProvider(_channelId);
+        final projection = channelTimelineProjectionProvider((
+          channelId: _channelId,
+          personal: false,
+          allowPreview: false,
+        ));
+        container.listen(projection, (_, _) {});
+        await _pumpEventQueue();
+        final notifier = container.read(provider.notifier);
+        NostrEvent reply(int i) => _event(
+          id: indexedThreadId('reply-$i'),
+          createdAt: 20 + i,
+          extraTags: const [
+            ['e', threadIdRoot, '', 'reply'],
+          ],
+        );
+        notifier.cacheConfirmedThreadReplies([
+          for (var i = 0; i < 255; i++) reply(i),
+        ]);
+        expect(
+          container.read(projection).summaries[threadIdRoot]?.isLowerBound ??
+              false,
+          isFalse,
+        );
+
+        final mine = reply(255);
+        notifier.addLocalMessage(mine);
+        notifier.completeLocalMessage(mine.id);
+
+        expect(notifier.threadSummaries[threadIdRoot]?.isLowerBound, isTrue);
+        expect(
+          container.read(projection).summaries[threadIdRoot]?.isLowerBound,
+          isTrue,
+        );
+      },
+    );
+  });
+
+  testWidgets('preview starts its read after one connected grace period', (
+    tester,
+  ) async {
+    const scope = (communityId: 'preview-delay', pubkey: 'viewer');
+    final pendingHistory = Completer<List<NostrEvent>>();
+    final relay = _RecordingRelaySessionNotifier(
+      queryResults: [pendingHistory.future],
+    );
+    var cacheOperations = 0;
+    final store = SavedMessageStore(
+      root: () async {
+        cacheOperations++;
+        return null;
+      },
+      diagnostics: const NoopDiagnosticReporter(),
+    );
+    final container = ProviderContainer(
+      overrides: [
+        relaySessionProvider.overrideWith(() => relay),
+        savedMessageScopeProvider.overrideWithValue(scope),
+        savedMessageStoreProvider.overrideWithValue(store),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.listen(channelMessagesProvider(_channelId), (_, _) {});
+    await tester.idle();
+    await relay.subscribed;
+    final preview = savedChannelPreviewProvider(_channelId);
+    container.listen(preview, (_, _) {});
+
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(cacheOperations, 0);
+    relay.emit(
+      NostrEvent(
+        id: 'preview-delay-edit',
+        pubkey: 'author',
+        kind: EventKind.streamMessageEdit,
+        createdAt: 1,
+        tags: const [
+          ['h', _channelId],
+          ['e', 'target'],
+        ],
+        content: 'Edited text',
+        sig: '',
+      ),
+    );
+    await tester.idle();
+    expect(cacheOperations, 1);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(cacheOperations, 2);
+    expect(await container.read(preview.future), isNull);
+  });
+
+  testWidgets('the saved page write waits for a frame', (tester) async {
+    final container = ProviderContainer(
+      overrides: [
+        savedMessageRootProvider.overrideWith(
+          (ref) async => Directory.systemTemp,
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    var writing = false;
+    final store = SavedMessageStore(
+      root: () async {
+        writing = true;
+        return null;
+      },
+      diagnostics: const NoopDiagnosticReporter(),
+    );
+    final ticket = store.capture(
+      (communityId: 'frame-test', pubkey: 'viewer'),
+      (channelId: _channelId, rootId: ''),
+    );
+    final save = Provider(
+      (ref) => saveMessagePage(ref, store, ticket, [], isCurrent: () => true),
+    );
+
+    final saved = container.read(save);
+    await tester.idle();
+    expect(writing, isFalse);
+    await tester.pump();
+    await saved;
+    expect(writing, isTrue);
+  });
+
+  flutter_test.test('relay access refusal purges the saved channel', () async {
+    const scope = (
+      communityId: 'cache-test-community',
+      pubkey: 'cache-test-user',
+    );
+    const page = (channelId: _channelId, rootId: '');
+    final root = await Directory.systemTemp.createTemp('buzz-access-cache');
+    addTearDown(() => root.delete(recursive: true));
+    final denial = RelayException(
+      403,
+      '{"error":"restricted: not a channel member"}',
+    );
+    final relay = _RecordingRelaySessionNotifier(queryResults: [denial]);
+    final container = ProviderContainer(
+      overrides: [
+        relaySessionProvider.overrideWith(() => relay),
+        savedMessageRootProvider.overrideWith((ref) async => root),
+        savedMessageScopeProvider.overrideWithValue(scope),
+      ],
+    );
+    addTearDown(container.dispose);
+    final store = container.read(savedMessageStoreProvider);
+    final ticket = store.capture(scope, page);
+    final event = NostrEvent.fromJson(
+      signNostrEvent(
+        secretKey:
+            '0000000000000000000000000000000000000000000000000000000000000001',
+        kind: EventKind.streamMessage,
+        content: 'Previously accessible',
+        tags: [
+          ['h', _channelId],
+        ],
+      ).toMap(),
+    );
+    await store.save(ticket, [event], relayAuthor: null);
+    expect(await store.read(ticket), [event]);
+    final refused = Completer<void>();
+    container.listen(channelMessagesProvider(_channelId), (_, state) {
+      if (state.error == denial && !refused.isCompleted) refused.complete();
+    });
+    await refused.future;
+    expect(await store.read(store.capture(scope, page)), isNull);
+    expect(relay.historyFilters, isEmpty);
+  });
+
+  flutter_test.test(
+    'live revocation rechecks history before purging the saved page',
+    () async {
+      const scope = (
+        communityId: 'cache-test-community',
+        pubkey: 'cache-test-user',
+      );
+      const page = (channelId: _channelId, rootId: '');
+      final root = await Directory.systemTemp.createTemp(
+        'buzz-live-revocation',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final event = NostrEvent.fromJson(
+        signNostrEvent(
+          secretKey:
+              '0000000000000000000000000000000000000000000000000000000000000001',
+          kind: EventKind.streamMessage,
+          content: 'Private history',
+          tags: [
+            ['h', _channelId],
+          ],
+        ).toMap(),
+      );
+      final lateHistory = Completer<List<NostrEvent>>();
+      final relay = _RecordingRelaySessionNotifier(
+        queryResults: [
+          [event, _bounds()],
+          RelayException(403, 'authorization denied\n'),
+          lateHistory.future,
+          [event, _bounds()],
+          const <NostrEvent>[],
+        ],
+      );
+      ProviderContainer open(
+        _RecordingRelaySessionNotifier session, {
+        Future<Directory>? blockedRoot,
+      }) {
+        final container = ProviderContainer(
+          overrides: [
+            relaySessionProvider.overrideWith(() => session),
+            savedMessageRootProvider.overrideWith(
+              (ref) async => blockedRoot == null ? root : await blockedRoot,
+            ),
+            savedMessageScopeProvider.overrideWithValue(scope),
+          ],
+        );
+        addTearDown(container.dispose);
+        return container;
+      }
+
+      final online = open(relay);
+      final store = online.read(savedMessageStoreProvider);
+      final ticket = store.capture(scope, page);
+      await store.save(ticket, [event], relayAuthor: null);
+      final messages = channelMessagesProvider(_channelId);
+      online.listen(messages, (_, _) {});
+      await _pumpEventQueue();
+      expect(online.read(messages).value, [event]);
+
+      relay.closeLive('restricted: authorization denied');
+      await _pumpEventQueue();
+      expect(online.read(messages).value, [event]);
+      expect(store.isCurrent(ticket), isTrue);
+      expect(await store.read(ticket), [event]);
+
+      relay.historyError = Exception('restricted: authorization denied');
+      relay.setConnected(false);
+      await _pumpEventQueue();
+      relay.setConnected(true);
+      await _pumpEventQueue();
+      expect(relay.queryFilters, hasLength(2));
+      expect(online.read(messages).value, [event]);
+      expect(store.isCurrent(ticket), isTrue);
+      expect(await store.read(ticket), [event]);
+
+      relay.setConnected(false);
+      await _pumpEventQueue();
+      relay.setConnected(true);
+      await _pumpEventQueue();
+      relay.closeLive('restricted: channel access revoked');
+      lateHistory.complete([_event(id: 'stale', createdAt: 10), _bounds()]);
+      await _pumpEventQueue();
+      final afterArchive = await store.read(store.capture(scope, page));
+      expect(relay.queryFilters, hasLength(4));
+      expect(online.read(messages).value, [event]);
+      expect(afterArchive, [event]);
+
+      final gate = Completer<Directory>();
+      final pausedRelay = _RecordingRelaySessionNotifier();
+      final paused = open(pausedRelay, blockedRoot: gate.future);
+      paused.read(relaySessionProvider);
+      pausedRelay.setConnected(false);
+      final preview = savedChannelPreviewProvider(_channelId);
+      final projection = channelTimelineProjectionProvider((
+        channelId: _channelId,
+        personal: false,
+        allowPreview: true,
+      ));
+      final listener = paused.listen(projection, (_, _) {});
+      final pendingPreview = paused.read(preview.future);
+      listener.pause();
+      gate.complete(root);
+      final saved = await pendingPreview;
+      listener.resume();
+      expect(saved?.events, [event]);
+      expect(paused.read(projection).messages.value, [event]);
+      expect(pausedRelay.queryFilters, isEmpty);
+      listener.close();
+
+      // The same live CLOSED can signal actual membership loss. The window
+      // returns no bounds and the history request explicitly refuses access.
+      relay.historyError = Exception('restricted: not a channel member');
+      relay.closeLive('restricted: channel access revoked');
+      await _pumpEventQueue();
+      expect(relay.queryFilters, hasLength(5));
+      expect(isRelayAccessDenied(online.read(messages).error!), isTrue);
+      expect(online.read(messages).value, isNull);
+      expect(store.isCurrent(ticket), isFalse);
+      expect(await store.read(store.capture(scope, page)), isNull);
+
+      final offlineRelay = _RecordingRelaySessionNotifier();
+      final offline = open(offlineRelay);
+      offline.read(relaySessionProvider);
+      offlineRelay.setConnected(false);
+      offline.listen(preview, (_, _) {});
+      expect(await offline.read(preview.future), isNull);
+    },
+  );
+
+  for (final mutation in ['delete', 'edit', 'unreact']) {
+    flutter_test.test('offline page after live $mutation', () async {
+      const scope = (
+        communityId: 'cache-test-community',
+        pubkey: 'cache-test-user',
+      );
+      const page = (channelId: _channelId, rootId: '');
+      final root = await Directory.systemTemp.createTemp('buzz-live-cache');
+      addTearDown(() => root.delete(recursive: true));
+      final query = Completer<List<NostrEvent>>();
+      final relay = _RecordingRelaySessionNotifier(
+        queryResults: [query.future],
+      );
+      ProviderContainer makeContainer(_RecordingRelaySessionNotifier session) {
+        final container = ProviderContainer(
+          overrides: [
+            relaySessionProvider.overrideWith(() => session),
+            savedMessageRootProvider.overrideWith((ref) async => root),
+            savedMessageScopeProvider.overrideWithValue(scope),
+          ],
+        );
+        addTearDown(container.dispose);
+        return container;
+      }
+
+      final online = makeContainer(relay);
+      final store = online.read(savedMessageStoreProvider);
+      NostrEvent signed(
+        int kind,
+        String content, {
+        String? target,
+      }) => NostrEvent.fromJson(
+        signNostrEvent(
+          secretKey:
+              '0000000000000000000000000000000000000000000000000000000000000001',
+          kind: kind,
+          content: content,
+          tags: [
+            ['h', _channelId],
+            if (target != null) ['e', target],
+          ],
+        ).toMap(),
+      );
+      final event = signed(EventKind.streamMessage, 'Original message');
+      final untouched = signed(EventKind.streamMessage, 'Another message');
+      final reaction = signed(EventKind.reaction, '+', target: event.id);
+      final unreact = mutation == 'unreact';
+      final oldPage = [event, untouched, if (unreact) reaction];
+      final expected = [untouched, if (unreact) event];
+      final ticket = store.capture(scope, page);
+      await store.save(ticket, oldPage, relayAuthor: null);
+      expect(await store.read(ticket), oldPage);
+      final messages = channelMessagesProvider(_channelId);
+      online.listen(messages, (_, _) {});
+      await relay.subscribed;
+      final preview = savedChannelPreviewProvider(_channelId);
+      online.listen(preview, (_, _) {});
+      expect(
+        (await online.read(preview.future))?.events,
+        unorderedEquals(oldPage),
+      );
+
+      final live = signed(EventKind.streamMessage, 'New live message');
+      relay.emit(live);
+      await Future<void>.microtask(() {});
+      expect(online.read(messages).value, contains(live));
+      expect(online.read(messages.notifier).hasLoadedHistory, isFalse);
+      expect(online.read(preview).value?.events, unorderedEquals(oldPage));
+      relay.emit(
+        NostrEvent(
+          id: 'live-mutation',
+          pubkey: event.pubkey,
+          kind: mutation == 'edit'
+              ? EventKind.streamMessageEdit
+              : EventKind.deletion,
+          createdAt: event.createdAt + 1,
+          tags: [
+            if (!unreact) ['h', _channelId],
+            ['e', unreact ? reaction.id : event.id],
+          ],
+          content: mutation == 'edit' ? 'Edited message' : '',
+          sig: '',
+        ),
+      );
+      await Future<void>.microtask(() {});
+      final projection = online.read(
+        channelTimelineProjectionProvider((
+          channelId: _channelId,
+          personal: false,
+          allowPreview: true,
+        )),
+      );
+      expect(projection.relayHistoryReady, isFalse);
+      expect(
+        formatTimeline(
+          projection.messages.requireValue,
+        ).map((row) => row.content),
+        unorderedEquals([
+          untouched.content,
+          live.content,
+          if (mutation == 'edit') 'Edited message',
+          if (unreact) event.content,
+        ]),
+      );
+
+      // An initial relay query already in flight cannot restore the old page.
+      query.complete([...oldPage, _bounds()]);
+      await _pumpEventQueue();
+      expect(store.isCurrent(ticket), isFalse);
+      expect(
+        await store.read(store.capture(scope, page)),
+        unorderedEquals(expected),
+      );
+
+      final offlineRelay = _RecordingRelaySessionNotifier();
+      final offline = makeContainer(offlineRelay);
+      offline.read(relaySessionProvider);
+      offlineRelay.setConnected(false);
+      offline.listen(messages, (_, _) {});
+      offline.listen(preview, (_, _) {});
+      expect(
+        (await offline.read(preview.future))?.events,
+        unorderedEquals(expected),
+      );
+      expect(offlineRelay.queryFilters, isEmpty);
+    });
+  }
+
+  test(
+    'window access denial cannot be masked by a transient WS fallback',
+    () async {
+      final denial = RelayException(403, 'restricted: not a channel member');
+      final relay = _RecordingRelaySessionNotifier(
+        queryResults: [
+          [_event(id: 'private-transcript', createdAt: 10), _bounds()],
+          denial,
+        ],
+      );
+      final container = _buildContainer(relay);
+      addTearDown(container.dispose);
+      final provider = channelMessagesProvider(_channelId);
+      container.listen(provider, (_, _) {});
+      await _pumpEventQueue();
+      expect(
+        container.read(provider).requireValue.single.id,
+        'private-transcript',
+      );
+      relay.historyError = Exception('connection reset');
+      relay.setConnected(false);
+      await _pumpEventQueue();
+      relay.setConnected(true);
+      await _pumpEventQueue();
+      expect(container.read(provider).error, same(denial));
+      expect(container.read(provider).value, isNull);
+      expect(relay.historyFilters, isEmpty);
+    },
+  );
+
   test(
     'Solo notification target does not skip the intervening history',
     () async {
@@ -60,8 +760,12 @@ void main() {
         container.read(meMessagesProvider(_channelId)).value!.first.id,
         'older',
       );
+      // The flat timeline reads legacy history: the target sits above the
+      // unloaded pages until paging reaches it.
+      expect(notifier.isDetachedTarget('older'), isTrue);
       expect(await notifier.fetchOlder(), isTrue);
       expect(await notifier.fetchOlder(), isTrue);
+      expect(notifier.isDetachedTarget('older'), isFalse);
       expect(await notifier.fetchOlder(), isFalse);
       expect(container.read(meMessagesProvider(_channelId)).value!.length, 351);
     },
@@ -123,6 +827,7 @@ void main() {
 
     historyIdReads = 0;
     relaySession.emit(_event(id: 'live', createdAt: 20));
+    await Future<void>.microtask(() {});
 
     // One read checks page membership; one builds the flattened window. The
     // distinct timestamps need no id tie-break when sorting. A redundant
@@ -168,6 +873,7 @@ void main() {
         // tie-break within a second, on both sides of the deep-link fast path.
         relaySession.emit(_event(id: 'a-live', createdAt: 15));
         relaySession.emit(_event(id: 'z-live', createdAt: 15));
+        await Future<void>.microtask(() {});
         expect(
           container
               .read(channelMessagesProvider(_channelId))
@@ -185,6 +891,7 @@ void main() {
         if (retainDeepLink) {
           notifier.releaseDeepLinkEvents(['deep-link']);
           relaySession.emit(_event(id: 'newest-live', createdAt: 30));
+          await Future<void>.microtask(() {});
           expect(
             container
                 .read(channelMessagesProvider(_channelId))
@@ -1125,6 +1832,12 @@ void main() {
       final state = container.read(channelMessagesProvider(_channelId));
       expect(state.hasError, isFalse);
       expect(state.value?.map((event) => event.id), ['live']);
+      expect(
+        container
+            .read(channelMessagesProvider(_channelId).notifier)
+            .historyRefreshFailed,
+        isTrue,
+      );
     },
   );
 
@@ -1166,6 +1879,267 @@ void main() {
             ?.map((event) => event.id),
         ['z-target', 'm-history', 'a-target'],
       );
+    },
+  );
+
+  test('a failed first load keeps its error past a target lookup', () async {
+    final relaySession = _RecordingRelaySessionNotifier();
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    final load = container.read(provider.notifier).loadEventsById(const [
+      'hit',
+    ]);
+    await _pumpEventQueue();
+    relaySession.failHistory(Exception('history failed'));
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory([_event(id: 'hit', createdAt: 10)]);
+    await load;
+    await _pumpEventQueue();
+
+    // A target-only list would replace "Failed to load messages" and Retry.
+    expect(container.read(provider).hasError, isTrue);
+  });
+
+  List<NostrEvent> olderWindow() => [
+    _event(id: _paddedId('a100'), createdAt: 100),
+    _event(id: _paddedId('a50'), createdAt: 50),
+    _bounds(hasMore: true, cursorCreatedAt: 50, cursorId: _paddedId('a50')),
+  ];
+
+  test('a release ends only its own open\'s hold on a target', () async {
+    final target = _paddedId('a10');
+    final relaySession = _RecordingRelaySessionNotifier(
+      queryResults: [olderWindow()],
+    );
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    await _pumpEventQueue();
+    final notifier = container.read(provider.notifier);
+    final first = notifier.loadEventsById([target]);
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory([_event(id: target, createdAt: 10)]);
+    await first;
+    expect(notifier.isDetachedTarget(target), isTrue);
+    // A second page finds the target already shown, then closes.
+    await notifier.loadEventsById([target]);
+    notifier.releaseDeepLinkEvents([target]);
+
+    // The first page still holds it above the unloaded history.
+    expect(notifier.isDetachedTarget(target), isTrue);
+    notifier.releaseDeepLinkEvents([target]);
+    expect(notifier.isDetachedTarget(target), isFalse);
+
+    // A target released before its read lands is not pinned.
+    final closed = _paddedId('a20');
+    final abandoned = notifier.loadEventsById([closed]);
+    await _pumpEventQueue();
+    notifier.releaseDeepLinkEvents([closed]);
+    relaySession.completeTargetHistory([_event(id: closed, createdAt: 20)]);
+    await abandoned;
+    expect(notifier.isDetachedTarget(closed), isFalse);
+  });
+
+  test('pages opening one target share its read, and pages that joined '
+      'a failed read share one more', () async {
+    final target = _paddedId('a10');
+    final relaySession = _RecordingRelaySessionNotifier(
+      queryResults: [olderWindow()],
+    );
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    await _pumpEventQueue();
+    final notifier = container.read(provider.notifier);
+    int idReads() => relaySession.historyFilters
+        .where((filter) => filter.ids != null)
+        .length;
+
+    final first = notifier.loadEventsById([target]);
+    final joiners = [
+      for (var tap = 0; tap < 3; tap++) notifier.loadEventsById([target]),
+    ];
+    await _pumpEventQueue();
+    expect(idReads(), 1);
+    // The first read may have used up its deadline before the others
+    // joined it, so they read once more, on a fresh deadline, together.
+    relaySession.failTargetHistory(Exception('timed out'));
+    await expectLater(first, throwsException);
+    await _pumpEventQueue();
+    expect(idReads(), 2);
+    // A new page joins that read rather than sending a third.
+    final later = notifier.loadEventsById([target]);
+    await _pumpEventQueue();
+    expect(idReads(), 2);
+    relaySession.completeTargetHistory([_event(id: target, createdAt: 10)]);
+    await Future.wait([...joiners, later]);
+    expect(notifier.isDetachedTarget(target), isTrue);
+    expect(idReads(), 2);
+
+    // A finished read is not joined: a target it did not return is read
+    // afresh on the next open.
+    final missing = _paddedId('a20');
+    final lost = notifier.loadEventsById([missing]);
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory(const []);
+    await lost;
+    final reopen = notifier.loadEventsById([missing]);
+    await _pumpEventQueue();
+    expect(idReads(), 4);
+    relaySession.completeTargetHistory([_event(id: missing, createdAt: 20)]);
+    await reopen;
+    expect(notifier.isDetachedTarget(missing), isTrue);
+  });
+
+  test(
+    'a page opened while access was denied releases only its hold',
+    () async {
+      final target = _paddedId('a10');
+      final relaySession = _RecordingRelaySessionNotifier(
+        queryResults: [olderWindow(), olderWindow()],
+      );
+      final container = _buildContainer(relaySession);
+      addTearDown(container.dispose);
+      final provider = channelMessagesProvider(_channelId);
+      container.listen(provider, (_, _) {});
+      await relaySession.subscribed;
+      await _pumpEventQueue();
+      final notifier = container.read(provider.notifier);
+      Future<void> open() async {
+        final load = notifier.loadEventsById([target]);
+        await _pumpEventQueue();
+        relaySession.completeTargetHistory([_event(id: target, createdAt: 10)]);
+        await load;
+      }
+
+      await open(); // The first page holds the target through the denial.
+      relaySession.closeLive('restricted: not a channel member');
+      await _pumpEventQueue();
+      expect(notifier.isAccessDenied, isTrue);
+      // This open is refused, but its page still releases when it closes.
+      await notifier.loadEventsById([target]);
+      relaySession.setConnected(false);
+      relaySession.setConnected(true);
+      await _pumpEventQueue();
+      expect(notifier.isAccessDenied, isFalse);
+      await open();
+      expect(notifier.isDetachedTarget(target), isTrue);
+      // The refused page and the third close; the first still holds it.
+      notifier.releaseDeepLinkEvents([target]);
+      notifier.releaseDeepLinkEvents([target]);
+      expect(notifier.isDetachedTarget(target), isTrue);
+      notifier.releaseDeepLinkEvents([target]);
+      expect(notifier.isDetachedTarget(target), isFalse);
+    },
+  );
+
+  test('reports a deep-link target above unloaded history', () async {
+    const id = _paddedId;
+    String cursorKey(int createdAt, String eventId) =>
+        '${_channelId.toLowerCase()}:$createdAt:$eventId';
+    final relaySession = _RecordingRelaySessionNotifier(
+      queryResults: [
+        [
+          _event(id: id('a100'), createdAt: 100),
+          _event(id: id('a50'), createdAt: 50),
+          _bounds(hasMore: true, cursorCreatedAt: 50, cursorId: id('a50')),
+        ],
+        [
+          _event(id: id('a30'), createdAt: 30),
+          _bounds(dTag: cursorKey(50, id('a50'))),
+        ],
+      ],
+    );
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    await _pumpEventQueue();
+    final notifier = container.read(provider.notifier);
+
+    final load = notifier.loadEventsById([id('a10'), id('a100')]);
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory([
+      _event(id: id('a10'), createdAt: 10),
+      _event(id: id('a100'), createdAt: 100),
+    ]);
+    await load;
+    expect(notifier.isDetachedTarget(id('a10')), isTrue);
+    expect(notifier.isDetachedTarget(id('a100')), isFalse);
+    expect(notifier.isDetachedTarget(id('a50')), isFalse);
+
+    // Once history reaches the channel's start, nothing is above a gap.
+    expect(await notifier.fetchOlder(), isTrue);
+    expect(notifier.isDetachedTarget(id('a10')), isFalse);
+  });
+
+  test(
+    'keeps a deep-link target whose lookup was held until connect',
+    () async {
+      final relaySession = _RecordingRelaySessionNotifier();
+      final container = _buildContainer(relaySession);
+      addTearDown(container.dispose);
+      container.read(relaySessionProvider);
+      relaySession.setConnected(false);
+      final provider = channelMessagesProvider(_channelId);
+      container.listen(provider, (_, _) {});
+      await _pumpEventQueue();
+
+      // The session holds an ID lookup sent while disconnected and answers it
+      // after authentication, so the reply crosses the connect's re-init.
+      final targetLoad = container.read(provider.notifier).loadEventsById(
+        const ['deep-link'],
+      );
+      relaySession.setConnected(true);
+      await relaySession.subscribed;
+      relaySession.completeHistory([_event(id: 'newer', createdAt: 20)]);
+      await _pumpEventQueue();
+      relaySession.completeTargetHistory([
+        _event(id: 'deep-link', createdAt: 10),
+      ]);
+      await targetLoad;
+      await _pumpEventQueue();
+
+      expect(container.read(provider).value?.map((event) => event.id), [
+        'deep-link',
+        'newer',
+      ]);
+    },
+  );
+
+  test(
+    'drops a deep-link lookup reply that lands after access denial',
+    () async {
+      final relaySession = _RecordingRelaySessionNotifier();
+      final container = _buildContainer(relaySession);
+      addTearDown(container.dispose);
+      final provider = channelMessagesProvider(_channelId);
+      container.listen(provider, (_, _) {});
+      await relaySession.subscribed;
+      relaySession.completeHistory([_event(id: 'newer', createdAt: 20)]);
+      await _pumpEventQueue();
+
+      final targetLoad = container.read(provider.notifier).loadEventsById(
+        const ['deep-link'],
+      );
+      relaySession.closeLive('restricted: not a channel member');
+      await _pumpEventQueue();
+      relaySession.completeTargetHistory([
+        _event(id: 'deep-link', createdAt: 10),
+      ]);
+      await targetLoad;
+      await _pumpEventQueue();
+
+      expect(isRelayAccessDenied(container.read(provider).error!), isTrue);
+      expect(container.read(provider).value, isNull);
     },
   );
 
@@ -3096,6 +4070,7 @@ void main() {
       for (final reply in replies) {
         session.emit(reply);
       }
+      await Future<void>.microtask(() {});
       expect(notifier.threadSummaries[threadIdRoot]?.isLowerBound, isTrue);
       expect(
         session.queryFilters.where(
@@ -3489,6 +4464,7 @@ void main() {
             notifier.cacheThreadDeletions([deletion]);
           } else {
             session.emit(deletion);
+            await Future<void>.microtask(() {});
           }
           expect(
             notifier.threadSummaries[threadIdRoot]?.descendantCount,
@@ -4011,6 +4987,7 @@ void main() {
         for (final reply in replies) {
           session.emit(reply);
         }
+        await Future<void>.microtask(() {});
         if (source == 'fallback') {
           session.setConnected(false);
           await _pumpEventQueue();
@@ -4330,6 +5307,7 @@ void main() {
             sig: '',
           ),
         );
+        await Future<void>.microtask(() {});
         const args = ThreadRepliesArgs(
           channelId: _channelId,
           rootId: threadIdRoot,
@@ -4631,6 +5609,7 @@ void main() {
             isTrue,
           );
           session.emit(_summary(rootId: threadIdRoot, replyCount: 1));
+          await Future<void>.microtask(() {});
           expect(
             notifier.threadSummaries[threadIdRoot]!.isCountPending,
             isFalse,
@@ -4859,6 +5838,7 @@ void main() {
         isTrue,
       );
       session.emit(_summary(rootId: threadIdUnrelated, replyCount: 2));
+      await Future<void>.microtask(() {});
       expect(
         notifier.threadSummaries[threadIdUnrelated]!.isCountPending,
         isFalse,
@@ -5136,6 +6116,7 @@ void main() {
             sig: 'sig',
           ),
         );
+        await Future<void>.microtask(() {});
         expect(
           notifier.threadSummaries[threadIdBroadcast]?.isCountPending,
           isTrue,
@@ -5321,6 +6302,7 @@ void main() {
       session.emit(
         _summary(rootId: threadIdRoot, replyCount: 1, descendantCount: 1),
       );
+      await Future<void>.microtask(() {});
       expect(
         notifier.threadSummaries[threadIdBroadcast]!.isCountPending,
         isTrue,
@@ -5517,6 +6499,7 @@ void main() {
         );
         expect(await notifier.fetchOlder(), isTrue);
         session.emit(_summary(rootId: threadIdRoot, replyCount: 1));
+        await Future<void>.microtask(() {});
         expect(notifier.threadSummaries[threadIdRoot]!.descendantCount, 0);
         await Future<void>.delayed(const Duration(milliseconds: 300));
         expect(
@@ -5685,6 +6668,7 @@ void main() {
           channelMessagesProvider(_channelId).notifier,
         );
         session.emit(reply);
+        await Future<void>.microtask(() {});
         expect(
           notifier.threadSummaries,
           isEmpty,
@@ -5757,6 +6741,7 @@ void main() {
         ),
       );
     }
+    await Future<void>.microtask(() {});
     expect(notifier.cachedThreadReplyIds(threadIdOldDashRoot), isEmpty);
     final entries = buildMainTimelineEntries(
       formatTimeline(
@@ -5809,7 +6794,10 @@ void main() {
           addTearDown(container.dispose);
           container.listen(channelMessagesProvider(_channelId), (_, _) {});
           await _pumpEventQueue();
-          if (!fromHistory) session.emit(reply);
+          if (!fromHistory) {
+            session.emit(reply);
+            await Future<void>.microtask(() {});
+          }
           final notifier = container.read(
             channelMessagesProvider(_channelId).notifier,
           );
@@ -6027,6 +7015,7 @@ void main() {
     );
     final snapshot = notifier.cachedThreadReplyIds(threadIdRoot);
     session.emit(deletion(EventKind.deletion));
+    await Future<void>.microtask(() {});
     final queryVersion = notifier.beginThreadQuery(threadIdRoot);
     notifier.cacheCompleteThreadQuery(threadIdRoot, snapshot, [
       survivor,
@@ -6041,6 +7030,7 @@ void main() {
     session.setConnected(true);
     await _pumpEventQueue();
     session.emit(_event(id: 'after-reconnect', createdAt: 101));
+    await Future<void>.microtask(() {});
     expect(
       container
           .read(channelMessagesProvider(_channelId))
@@ -6360,6 +7350,167 @@ void main() {
       ['older', 'head'],
     );
   });
+
+  test(
+    'live bursts coalesce into one publish, reconcile intra-batch reply deletion, and notify summaries separately',
+    () async {
+      final session = _RecordingRelaySessionNotifier(
+        queryResults: [
+          [
+            _event(id: threadIdOtherRoot, createdAt: 11),
+            _event(id: threadIdRoot, createdAt: 10),
+            _summary(rootId: threadIdOtherRoot, replyCount: 1, createdAt: 15),
+            _bounds(),
+          ],
+          [
+            _event(id: 'reconnect-marker', createdAt: 55),
+            _event(id: threadIdOtherRoot, createdAt: 11),
+            _event(id: threadIdRoot, createdAt: 10),
+            _summary(rootId: threadIdOtherRoot, replyCount: 3, createdAt: 50),
+            _bounds(),
+          ],
+        ],
+      );
+      final container = _buildContainer(session);
+      addTearDown(container.dispose);
+
+      var messagePublishes = 0;
+      var summaryPublishes = 0;
+      final initialLoaded = Completer<void>();
+      final reconnectedLoaded = Completer<void>();
+      container.listen(channelMessagesProvider(_channelId), (_, next) {
+        messagePublishes++;
+        final events = next.value;
+        if (events != null && !initialLoaded.isCompleted) {
+          initialLoaded.complete();
+        }
+        if (events != null &&
+            events.any((e) => e.id == 'reconnect-marker') &&
+            !reconnectedLoaded.isCompleted) {
+          reconnectedLoaded.complete();
+        }
+      });
+      container.listen(
+        channelThreadSummariesProvider((
+          channelId: _channelId,
+          personal: false,
+        )),
+        (_, _) {
+          summaryPublishes++;
+        },
+      );
+      await session.subscribed;
+      await initialLoaded.future;
+      messagePublishes = 0;
+      summaryPublishes = 0;
+
+      // Step 1: a multi-event burst delivered synchronously publishes once.
+      for (var i = 0; i < 10; i++) {
+        session.emit(_event(id: 'burst-$i', createdAt: 20 + i));
+      }
+      await Future<void>.microtask(() {});
+      expect(messagePublishes, 1);
+      final afterBurst = container
+          .read(channelMessagesProvider(_channelId))
+          .value!;
+      expect(afterBurst.length, 12);
+
+      // Step 2: a reply and its deletion in the same flush reconcile cleanly.
+      messagePublishes = 0;
+      final reply = _event(
+        id: 'ephemeral-reply',
+        createdAt: 40,
+        extraTags: const [
+          ['e', threadIdRoot, '', 'reply'],
+        ],
+      );
+      final deletion = NostrEvent(
+        id: 'delete-ephemeral-reply',
+        pubkey: 'author',
+        createdAt: 41,
+        kind: EventKind.deletion,
+        tags: const [
+          ['h', _channelId],
+          ['e', 'ephemeral-reply'],
+        ],
+        content: '',
+        sig: 'sig',
+      );
+      session.emit(reply);
+      session.emit(deletion);
+      await Future<void>.microtask(() {});
+      expect(messagePublishes, 1);
+      final notifier = container.read(
+        channelMessagesProvider(_channelId).notifier,
+      );
+      expect(
+        notifier.cachedThreadReplyIds(threadIdRoot),
+        isNot(contains('ephemeral-reply')),
+      );
+
+      // Step 3: a live 39005 summary updates channelThreadSummariesProvider
+      // without republishing channelMessagesProvider.
+      final eventsBeforeSummary = container
+          .read(channelMessagesProvider(_channelId))
+          .value!;
+      messagePublishes = 0;
+      summaryPublishes = 0;
+      session.emit(
+        _summary(
+          rootId: threadIdOtherRoot,
+          replyCount: 3,
+          descendantCount: 3,
+          createdAt: 50,
+        ),
+      );
+      await Future<void>.microtask(() {});
+      expect(messagePublishes, 0);
+      expect(summaryPublishes, 1);
+      expect(
+        identical(
+          container.read(channelMessagesProvider(_channelId)).value,
+          eventsBeforeSummary,
+        ),
+        isTrue,
+      );
+      final summary = container.read(
+        channelThreadSummariesProvider((
+          channelId: _channelId,
+          personal: false,
+        )),
+      )[threadIdOtherRoot];
+      expect(summary?.replyCount, 3);
+      expect(summary?.descendantCount, 3);
+
+      // Step 4: after a reconnect rebuild of channelMessagesProvider,
+      // channelThreadSummariesProvider keeps receiving live 39005 updates.
+      session.setConnected(false);
+      session.setConnected(true);
+      await reconnectedLoaded.future;
+      messagePublishes = 0;
+      summaryPublishes = 0;
+      session.emit(
+        _summary(
+          rootId: threadIdOtherRoot,
+          replyCount: 4,
+          descendantCount: 4,
+          createdAt: 60,
+        ),
+      );
+      await Future<void>.microtask(() {});
+      expect(messagePublishes, 0);
+      expect(summaryPublishes, 1);
+      expect(notifier.threadSummaries[threadIdOtherRoot]?.replyCount, 4);
+      final afterReconnectSummary = container.read(
+        channelThreadSummariesProvider((
+          channelId: _channelId,
+          personal: false,
+        )),
+      )[threadIdOtherRoot];
+      expect(afterReconnectSummary?.replyCount, 4);
+      expect(afterReconnectSummary?.descendantCount, 4);
+    },
+  );
 }
 
 const _channelId = '11111111-1111-4111-8111-111111111111';
@@ -6508,6 +7659,7 @@ class _DeletedTargetSummaryResponse {
 }
 
 class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
+  Object? historyError;
   final bool failSubscribe;
   final Queue<Object> _queryResults;
   final Queue<List<NostrEvent>> _historyResults;
@@ -6629,6 +7781,7 @@ class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
     NostrFilter filter, {
     Duration timeout = const Duration(seconds: 8),
   }) {
+    if (historyError != null) return Future.error(historyError!);
     operations.add('fetch');
     historyFilters.add(filter);
     if (filter.ids != null) {
@@ -6657,9 +7810,19 @@ class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
       throw Exception('subscribe failed');
     }
     _listeners.add(onEvent);
+    if (onClosed != null) _closeListeners.add(onClosed);
     return () {
       _listeners.remove(onEvent);
+      if (onClosed != null) _closeListeners.remove(onClosed);
     };
+  }
+
+  final _closeListeners = <void Function(String)>[];
+
+  void closeLive(String message) {
+    for (final listener in List.of(_closeListeners)) {
+      listener(message);
+    }
   }
 
   void emit(NostrEvent event) {
@@ -6670,6 +7833,10 @@ class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
 
   void completeTargetHistory(List<NostrEvent> events) {
     _targetHistories.removeFirst().complete(events);
+  }
+
+  void failTargetHistory(Object error) {
+    _targetHistories.removeFirst().completeError(error);
   }
 
   void completeHistory(List<NostrEvent> events) {

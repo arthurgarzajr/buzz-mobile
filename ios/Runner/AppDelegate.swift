@@ -19,6 +19,8 @@ import os.log
     accessGroup: Bundle.main.object(forInfoDictionaryKey: "BuzzKeychainAccessGroup") as? String
   )
   private var enrollmentTask: Task<Void, Never>?
+  private lazy var notificationReplyBridge = BuzzNotificationReplyBridge(
+    appGroupIdentifier: appGroupIdentifier)
   var appGroupIdentifier: String? {
     Bundle.main.object(forInfoDictionaryKey: "BuzzAppGroupIdentifier") as? String
   }
@@ -33,7 +35,11 @@ import os.log
   private var communityKeyboardChannel: FlutterMethodChannel?
   private var communityKeyboardObserver: NSObjectProtocol?
   private var hapticsChannel: FlutterMethodChannel?
+  private let voiceStartFeedback = UIImpactFeedbackGenerator(style: .medium)
+  private let voiceCancelFeedback = UIImpactFeedbackGenerator(style: .rigid)
   private var appGroupChannel: FlutterMethodChannel?
+  private var diagnosticsChannel: FlutterMethodChannel?
+  private var privateStorageChannel: FlutterMethodChannel?
   private var shareSuggestions: ShareSuggestions?
   private var qrScannerChannel: FlutterMethodChannel?
   private var inlinePhotoPickerSupportChannel: FlutterMethodChannel?
@@ -44,6 +50,7 @@ import os.log
   private var ageSignalRequestID: UUID?
   private var ageSignalResult: FlutterResult?
   private var concentricSheetSurfaceChannel: FlutterMethodChannel?
+  private var conversationMenu: ConversationMenu?
   private var nativePhotoZoomCoordinator: NativePhotoZoomCoordinator?
   private var nativeAttachmentPopoverCoordinator: NativeAttachmentPopoverCoordinator?
   private var nativeEmojiPickerCoordinator: NativeEmojiPickerCoordinator?
@@ -55,9 +62,11 @@ import os.log
   private var nativeCommunityEntryCoordinator: NativeCommunityEntryCoordinator?
   private var nativeProfileTextEditorCoordinator: NativeProfileTextEditorCoordinator?
   private var identityFilePlugin: IdentityFilePlugin?
+  private var photoLibrarySaver: PhotoLibrarySaver?
   private var watchPairingPlugin: WatchPairingPlugin?
   private var hostedHpkeChannel: FlutterMethodChannel?
   private var browserAuthBridge: BuzzBrowserAuthBridge?
+  private var deviceTranscriptionPlugin: DeviceTranscriptionPlugin?
   private var huddleMediaPlugin: HuddleMediaPlugin?
 
   override func application(
@@ -67,6 +76,7 @@ import os.log
     // Age checking and notification restoration run asynchronously from
     // Flutter. No age-related storage or platform request may delay launch.
     UNUserNotificationCenter.current().delegate = self
+    BuzzNotificationReplyBridge.registerCategory()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -74,10 +84,16 @@ import os.log
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     engineBridge.pluginRegistry.registrar(forPlugin: "BuzzToastLayer")?.register(
       ToastLayerFactory(), withId: "buzz/toast_layer")
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "ActiveDaysWheel") {
+      registrar.register(ActiveDaysWheelFactory(messenger: registrar.messenger()), withId: "buzz/active_days_wheel")
+    }
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "BuzzIosMediaCarousel") {
       registrar.register(IosMediaCarouselFactory(messenger: registrar.messenger()), withId: "buzz/ios_media_carousel")
     }
 
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "ConversationMenuRow") {
+      conversationMenu = ConversationMenu(messenger: registrar.messenger()) { registrar.viewController }
+    }
     let messenger = engineBridge.applicationRegistrar.messenger()
     let keyboardChannel = FlutterMethodChannel(
       name: "buzz/community_keyboard", binaryMessenger: messenger)
@@ -94,6 +110,7 @@ import os.log
       }
     }
     identityFilePlugin = IdentityFilePlugin(messenger: messenger)
+    photoLibrarySaver = PhotoLibrarySaver(messenger: messenger)
     #if DEBUG
     // Proof of concept; the Settings row that uses it is debug-only too.
     watchPairingPlugin = WatchPairingPlugin(messenger: messenger)
@@ -130,6 +147,7 @@ import os.log
         result(FlutterError(code: "backup_unavailable", message: nil, details: nil))
       }
     }
+    deviceTranscriptionPlugin = DeviceTranscriptionPlugin(messenger: messenger)
     huddleMediaPlugin = HuddleMediaPlugin(messenger: messenger)
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "BuzzIosNavigationBar") {
       registrar.register(IosNavigationBarFactory(messenger: messenger, parent: registrar.viewController), withId: "buzz/ios_navigation_bar")
@@ -151,6 +169,9 @@ import os.log
     apnsRegistrationBuffer.attach { [weak self] update in
       self?.pushChannel?.invokeMethod(update.method, arguments: update.arguments)
     }
+    notificationReplyBridge.notifyFlutter = { [weak self] in
+      self?.pushChannel?.invokeMethod("notificationReplyAvailable", arguments: nil)
+    }
     appGroupChannel = FlutterMethodChannel(
       name: "buzz/app_group",
       binaryMessenger: messenger
@@ -170,18 +191,55 @@ import os.log
         result(FlutterMethodNotImplemented)
       }
     }
+    diagnosticsChannel = FlutterMethodChannel(
+      name: "buzz/diagnostics",
+      binaryMessenger: messenger
+    )
+    diagnosticsChannel?.setMethodCallHandler { call, result in
+      guard call.method == "installIdDirectory" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      result(Self.backupExcludedSupportDirectory("Diagnostics"))
+    }
+    privateStorageChannel = FlutterMethodChannel(
+      name: "buzz/private_storage", binaryMessenger: messenger
+    )
+    privateStorageChannel?.setMethodCallHandler { call, result in
+      guard call.method == "messageOutboxDirectory" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      result(Self.backupExcludedSupportDirectory("message-outbox"))
+    }
     hapticsChannel = FlutterMethodChannel(
       name: "buzz/haptics",
       binaryMessenger: messenger
     )
-    hapticsChannel?.setMethodCallHandler { call, result in
-      guard call.method == "success" || call.method == "error" else {
+    hapticsChannel?.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
         result(FlutterMethodNotImplemented)
         return
       }
-      let generator = UINotificationFeedbackGenerator()
-      generator.prepare()
-      generator.notificationOccurred(call.method == "error" ? .error : .success)
+      switch call.method {
+      case "voicePrepareStart":
+        self.voiceStartFeedback.prepare()
+      case "voicePrepareCancel":
+        self.voiceCancelFeedback.prepare()
+      case "voiceStart":
+        self.voiceStartFeedback.impactOccurred(intensity: 1)
+        self.voiceCancelFeedback.prepare()
+      case "voiceCancel":
+        self.voiceCancelFeedback.impactOccurred(intensity: 1)
+        self.voiceCancelFeedback.prepare()
+      case "success", "error":
+        let generator = UINotificationFeedbackGenerator()
+        generator.prepare()
+        generator.notificationOccurred(call.method == "error" ? .error : .success)
+      default:
+        result(FlutterMethodNotImplemented)
+        return
+      }
       result(nil)
     }
     qrScannerChannel = FlutterMethodChannel(
@@ -276,6 +334,10 @@ import os.log
       )
     }
 
+    engineBridge.pluginRegistry.registrar(forPlugin: "BuzzHomeTabs")?.register(
+      NativeHomeTabsFactory(messenger: messenger), withId: "buzz/home_tabs"
+    )
+
     if let segmentedControlRegistrar = engineBridge.pluginRegistry.registrar(
       forPlugin: "BuzzNativeSegmentedControl"
     ) {
@@ -285,12 +347,12 @@ import os.log
       )
     }
 
-    if let skinToneRegistrar = engineBridge.pluginRegistry.registrar(
-      forPlugin: "BuzzNativeSkinToneControl"
+    if let toolStripRegistrar = engineBridge.pluginRegistry.registrar(
+      forPlugin: "BuzzComposerToolStripGlass"
     ) {
-      skinToneRegistrar.register(
-        NativeSkinToneControlFactory(messenger: messenger),
-        withId: "buzz/native_skin_tone_control"
+      toolStripRegistrar.register(
+        ComposerToolStripGlassFactory(messenger: toolStripRegistrar.messenger()),
+        withId: "buzz/composer_tool_strip_glass"
       )
     }
 
@@ -483,6 +545,25 @@ import os.log
     "ageUpper": NSNull(),
   ]
 
+  /// A durable Application Support directory excluded from device backups.
+  private static func backupExcludedSupportDirectory(_ name: String) -> String? {
+    guard
+      var directory = FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+      ).first?.appendingPathComponent(name, isDirectory: true)
+    else { return nil }
+    do {
+      try FileManager.default.createDirectory(
+        at: directory, withIntermediateDirectories: true)
+      var values = URLResourceValues()
+      values.isExcludedFromBackup = true
+      try directory.setResourceValues(values)
+      return directory.path
+    } catch {
+      return nil
+    }
+  }
+
   private static func handleQrScannerMethodCall(
     _ call: FlutterMethodCall,
     result: @escaping FlutterResult
@@ -628,6 +709,9 @@ import os.log
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
+    if notificationReplyBridge.handle(response, center: center, completion: completionHandler) {
+      return
+    }
     BuzzPushNotificationResponseCoordinator.handle(
       actionIdentifier: response.actionIdentifier,
       userInfo: response.notification.request.content.userInfo,
@@ -672,7 +756,9 @@ import os.log
     _ call: FlutterMethodCall,
     result: @escaping FlutterResult
   ) {
-    if pushSnapshotBridge.handle(call, result: result) {
+    if pushSnapshotBridge.handle(call, result: result)
+      || notificationReplyBridge.handle(call, result: result)
+    {
       return
     }
     switch call.method {
@@ -791,6 +877,19 @@ import os.log
             relayURL: relayURL
           )
           await MainActor.run { result(record.flutterArguments) }
+        } catch BuzzDevPushEnrollmentError.invalidGatewayResponse(let route) {
+          // Its own code, with no text from the reply, so Dart can report
+          // contract drift without parsing messages. The details are only the
+          // fixed route label, so local logs still tell the routes apart.
+          await MainActor.run {
+            result(
+              FlutterError(
+                code: "gateway_response_invalid",
+                message: "The push gateway sent a response the app cannot read.",
+                details: route
+              )
+            )
+          }
         } catch {
           await MainActor.run {
             result(
@@ -1192,17 +1291,5 @@ import os.log
         }
       }
     }
-  }
-}
-
-extension BuzzPushNavigationTarget {
-  var flutterArguments: [String: String] {
-    var arguments = [
-      "eventId": eventID,
-      "communityId": communityID,
-      "channelId": channelID,
-    ]
-    arguments["threadRootId"] = threadRootID
-    return arguments
   }
 }

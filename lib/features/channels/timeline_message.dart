@@ -113,23 +113,24 @@ class SystemEvent {
     return switch (type) {
       SystemEventType.memberJoined => () {
         if (actorPubkey != null && actorPubkey == targetPubkey) {
-          return '$actor joined the channel';
+          return '$actor joined the conversation';
         }
         final target = resolveLabel(targetPubkey);
-        return '$actor added $target to the channel';
+        return '$actor added $target to the conversation';
       }(),
-      SystemEventType.memberLeft => '$actor left the channel',
+      SystemEventType.memberLeft => '$actor left the conversation',
       SystemEventType.memberRemoved => () {
         final target = resolveLabel(targetPubkey);
-        return '$actor removed $target from the channel';
+        return '$actor removed $target from the conversation';
       }(),
       SystemEventType.topicChanged =>
         '$actor ${describeChannelTextFieldChange('topic', topic)}',
       SystemEventType.purposeChanged =>
         '$actor ${describeChannelTextFieldChange('purpose', purpose)}',
-      SystemEventType.channelCreated => '$actor created this channel',
-      SystemEventType.channelArchived => '$actor archived this channel',
-      SystemEventType.channelUnarchived => '$actor unarchived this channel',
+      SystemEventType.channelCreated => '$actor created this conversation',
+      SystemEventType.channelArchived => '$actor archived this conversation',
+      SystemEventType.channelUnarchived =>
+        '$actor unarchived this conversation',
       SystemEventType.huddleStarted => '$actor started a huddle',
       SystemEventType.huddleEnded => '$actor ended the huddle',
     };
@@ -344,9 +345,14 @@ VoidCallback? debugOnFormatTimeline;
 ///
 /// Mirrors the desktop's `formatTimelineMessages` logic.
 /// [currentPubkey] is used to determine if the current user has reacted.
+/// [agentOwners] maps authors to owners verified from their signed profiles,
+/// and [relayPubkey] is the relay's trusted signing key, used to recognize
+/// attributed authors; `useEditAuthority` supplies both.
 List<TimelineMessage> formatTimeline(
   List<NostrEvent> events, {
   String? currentPubkey,
+  Map<String, String> agentOwners = const {},
+  String? relayPubkey,
 }) {
   assert(() {
     debugOnFormatTimeline?.call();
@@ -368,13 +374,19 @@ List<TimelineMessage> formatTimeline(
   }
 
   // 2. Build edit map: targetId → latest edit content.
+  final targets = {for (final event in events) event.id.toLowerCase(): event};
   final edits = <String, _Edit>{};
   for (final event in events) {
     if (event.kind != EventKind.streamMessageEdit) continue;
     if (deletedIds.contains(event.id)) continue;
 
-    final targetId = _lastETag(event.tags);
+    final targetId = _firstEditTarget(event.tags);
     if (targetId == null || deletedIds.contains(targetId)) continue;
+    final target = targets[targetId];
+    if (target == null ||
+        !_mayEditMessage(event, target, agentOwners, relayPubkey)) {
+      continue;
+    }
 
     // Greatest (created_at, id) wins, as the relay resolves effective edits
     // (docs/effective-message-edits.md), whatever order [events] is in.
@@ -392,58 +404,11 @@ List<TimelineMessage> formatTimeline(
     }
   }
 
-  // 3. Aggregate reactions: targetId → { emoji → { pubkey → eventId } }.
-  final reactionMap = <String, Map<String, Map<String, String>>>{};
-  final reactionEmojiUrls = <String, Map<String, String>>{};
-  for (final event in events) {
-    if (event.kind != EventKind.reaction) continue;
-    if (deletedIds.contains(event.id)) continue;
-
-    final targetId = _lastETag(event.tags);
-    if (targetId == null || deletedIds.contains(targetId)) continue;
-
-    final emoji = event.content.trim();
-    if (emoji.isEmpty) continue;
-
-    reactionMap
-            .putIfAbsent(targetId, () => {})
-            .putIfAbsent(emoji, () => {})[event.pubkey.toLowerCase()] =
-        event.id;
-
-    final shortcode = normalizeShortcode(emoji);
-    if (shortcode != null) {
-      for (final tag in event.tags) {
-        if (tag.length < 3 || tag[0] != 'emoji') continue;
-        if (normalizeShortcode(tag[1]) == shortcode) {
-          reactionEmojiUrls.putIfAbsent(targetId, () => {})[emoji] = tag[2];
-          break;
-        }
-      }
-    }
-  }
-
-  final normalizedCurrentPubkey = currentPubkey?.toLowerCase();
-
-  List<TimelineReaction> reactionsFor(String eventId) {
-    final emojiMap = reactionMap[eventId];
-    if (emojiMap == null) return const [];
-
-    return [
-      for (final entry in emojiMap.entries)
-        TimelineReaction(
-          emoji: entry.key,
-          count: entry.value.length,
-          reactedByCurrentUser:
-              normalizedCurrentPubkey != null &&
-              entry.value.containsKey(normalizedCurrentPubkey),
-          userPubkeys: entry.value.keys.toList(),
-          emojiUrl: reactionEmojiUrls[eventId]?[entry.key],
-          currentUserReactionId: normalizedCurrentPubkey != null
-              ? entry.value[normalizedCurrentPubkey]
-              : null,
-        ),
-    ];
-  }
+  final reactions = timelineReactionsByMessage(
+    events,
+    deletedIds,
+    currentPubkey,
+  );
 
   // 4. Filter to visible content events and build TimelineMessages.
   final result = <TimelineMessage>[];
@@ -466,7 +431,7 @@ List<TimelineMessage> formatTimeline(
             tags: event.tags,
             isSystem: true,
             systemEvent: systemEvent,
-            reactions: reactionsFor(event.id),
+            reactions: reactions[event.id] ?? const [],
           ),
         );
       }
@@ -487,7 +452,7 @@ List<TimelineMessage> formatTimeline(
             tags: event.tags,
             isSystem: true,
             systemEvent: systemEvent,
-            reactions: reactionsFor(event.id),
+            reactions: reactions[event.id] ?? const [],
           ),
         );
       }
@@ -497,7 +462,7 @@ List<TimelineMessage> formatTimeline(
     if (event.kind == EventKind.streamMessage ||
         event.kind == EventKind.streamMessageV2 ||
         event.kind == EventKind.streamMessageDiff) {
-      final edit = edits[event.id];
+      final edit = edits[event.id.toLowerCase()];
       final effectiveTags = edit?.tags ?? event.tags;
       // Include both notify (`p`) and reference-only (`mention`) tags —
       // mirrors desktop's resolveMentionNames, so names in messages sent
@@ -516,7 +481,7 @@ List<TimelineMessage> formatTimeline(
           tags: effectiveTags,
           edited: edit != null,
           mentionPubkeys: mentions,
-          reactions: reactionsFor(event.id),
+          reactions: reactions[event.id] ?? const [],
           parentId: threadRef.parentId,
           rootId: threadRef.rootId,
         ),
@@ -760,7 +725,96 @@ class _Edit {
   });
 }
 
-/// Get the last `e` tag value (reaction/edit target convention).
+final _editHex = RegExp(r'^[0-9a-fA-F]{64}$');
+
+bool _isEditHex(String? value) =>
+    value != null && value.length == 64 && _editHex.hasMatch(value);
+
+String? _firstEditTarget(List<List<String>> tags) {
+  for (final tag in tags) {
+    if (tag.length >= 2 && tag[0] == 'e' && _isEditHex(tag[1])) {
+      return tag[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
+/// Message kinds whose author's verified owner may edit them.
+const _ownerEditableKinds = {
+  EventKind.streamMessage,
+  EventKind.streamMessageV2,
+  EventKind.streamMessageDiff,
+};
+
+bool _mayEditMessage(
+  NostrEvent edit,
+  NostrEvent target,
+  Map<String, String> agentOwners,
+  String? relayPubkey,
+) {
+  final signer = edit.pubkey.toLowerCase();
+  final author = _effectiveEditAuthor(target, relayPubkey);
+  if (signer == target.pubkey.toLowerCase() || signer == author) return true;
+  return _ownerMayEdit(edit, target) &&
+      signer == agentOwners[author]?.toLowerCase();
+}
+
+bool _ownerMayEdit(NostrEvent edit, NostrEvent target) =>
+    _ownerEditableKinds.contains(target.kind) &&
+    edit.channelId != null &&
+    edit.channelId == target.channelId;
+
+String _effectiveEditAuthor(NostrEvent target, String? relayPubkey) {
+  final signer = target.pubkey.toLowerCase();
+  if (signer != relayPubkey?.toLowerCase()) return signer;
+  return _attributedAuthor(target) ?? signer;
+}
+
+/// The author a relay-signed [target] names: its `actor`, else first `p`.
+/// Only meaningful once the target's signer is known to be the relay.
+String? _attributedAuthor(NostrEvent target) {
+  final actor = target.getTagValue('actor');
+  if (_isEditHex(actor)) return actor!.toLowerCase();
+  for (final tag in target.tags) {
+    if (tag.length >= 2 && tag[0] == 'p' && _isEditHex(tag[1])) {
+      return tag[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
+/// What the cross-signer edits in [events] need before [formatTimeline] can
+/// judge them: [owners] lists the authors whose verified owner could make an
+/// edit, and [relayKey] says a target names an attributed author, which
+/// counts only if the relay's signing key signed it. Edits by a message's
+/// own signer need neither.
+typedef EditAuthorityNeeds = ({List<String> owners, bool relayKey});
+
+/// Computes [EditAuthorityNeeds] for the edits in [events].
+EditAuthorityNeeds editAuthorityNeeds(List<NostrEvent> events) {
+  Map<String, NostrEvent>? targets;
+  final owners = <String>{};
+  var relayKey = false;
+  for (final edit in events) {
+    if (edit.kind != EventKind.streamMessageEdit) continue;
+    final targetId = _firstEditTarget(edit.tags);
+    if (targetId == null) continue;
+    targets ??= {for (final event in events) event.id.toLowerCase(): event};
+    final target = targets[targetId];
+    if (target == null ||
+        edit.pubkey.toLowerCase() == target.pubkey.toLowerCase()) {
+      continue;
+    }
+    final attributed = _attributedAuthor(target);
+    relayKey |= attributed != null;
+    if (!_ownerMayEdit(edit, target)) continue;
+    owners.add(target.pubkey.toLowerCase());
+    if (attributed != null) owners.add(attributed);
+  }
+  return (owners: owners.toList()..sort(), relayKey: relayKey);
+}
+
+/// Get the last `e` tag value (reaction target convention).
 String? _lastETag(List<List<String>> tags) {
   for (var i = tags.length - 1; i >= 0; i--) {
     final tag = tags[i];
@@ -793,4 +847,61 @@ String? _canonicalHuddleRoomId(Object? value) {
     return null;
   }
   return text.toLowerCase();
+}
+
+Map<String, List<TimelineReaction>> timelineReactionsByMessage(
+  List<NostrEvent> events,
+  Set<String> deletedIds,
+  String? currentPubkey,
+) {
+  // 3. Aggregate reactions: targetId → { emoji → { pubkey → eventId } }.
+  final reactionMap = <String, Map<String, Map<String, String>>>{};
+  final reactionEmojiUrls = <String, Map<String, String>>{};
+  for (final event in events) {
+    if (event.kind != EventKind.reaction) continue;
+    if (deletedIds.contains(event.id)) continue;
+
+    final targetId = _lastETag(event.tags);
+    if (targetId == null || deletedIds.contains(targetId)) continue;
+
+    final emoji = event.content.trim();
+    if (emoji.isEmpty) continue;
+
+    reactionMap
+            .putIfAbsent(targetId, () => {})
+            .putIfAbsent(emoji, () => {})[event.pubkey.toLowerCase()] =
+        event.id;
+
+    final shortcode = normalizeShortcode(emoji);
+    if (shortcode != null) {
+      for (final tag in event.tags) {
+        if (tag.length < 3 || tag[0] != 'emoji') continue;
+        if (normalizeShortcode(tag[1]) == shortcode) {
+          reactionEmojiUrls.putIfAbsent(targetId, () => {})[emoji] = tag[2];
+          break;
+        }
+      }
+    }
+  }
+
+  final normalizedCurrentPubkey = currentPubkey?.toLowerCase();
+
+  return {
+    for (final message in reactionMap.entries)
+      message.key: [
+        for (final entry in message.value.entries)
+          TimelineReaction(
+            emoji: entry.key,
+            count: entry.value.length,
+            reactedByCurrentUser:
+                normalizedCurrentPubkey != null &&
+                entry.value.containsKey(normalizedCurrentPubkey),
+            userPubkeys: entry.value.keys.toList(),
+            emojiUrl: reactionEmojiUrls[message.key]?[entry.key],
+            currentUserReactionId: normalizedCurrentPubkey != null
+                ? entry.value[normalizedCurrentPubkey]
+                : null,
+          ),
+      ],
+  };
 }

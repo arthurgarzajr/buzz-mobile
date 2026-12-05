@@ -19,6 +19,7 @@ import '../../shared/widgets/modal_presentation.dart';
 import '../channels/compose_bar.dart';
 import '../channels/channel_identity_names_provider.dart';
 import '../channels/message_content.dart';
+import '../channels/message_mention_pill.dart';
 import '../../shared/profile/user_cache_provider.dart';
 import '../../shared/profile/user_profile.dart';
 import '../profile/user_profile_sheet.dart';
@@ -82,6 +83,7 @@ class ForumThreadPage extends HookConsumerWidget {
         false;
 
     return FrostedScaffold(
+      yieldHeaderToLandscapeKeyboard: true,
       appBar: FrostedAppBar(
         title: const Text('Thread'),
         actions: [
@@ -147,7 +149,7 @@ class ForumThreadPage extends HookConsumerWidget {
             child: SheetActionSection(
               children: [
                 ListTile(
-                  leading: const Icon(BuzzIcons.copy),
+                  leading: const AppListRowIcon(BuzzIcons.copy),
                   title: const Text('Copy text'),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
@@ -155,7 +157,7 @@ class ForumThreadPage extends HookConsumerWidget {
                   },
                 ),
                 ListTile(
-                  leading: Icon(
+                  leading: AppListRowIcon(
                     BuzzIcons.trash2,
                     color: sheetContext.colors.error,
                   ),
@@ -233,16 +235,18 @@ class _ThreadContent extends HookConsumerWidget {
     final post = thread.post;
     final replies = thread.replies;
 
-    // Preload profiles for all participants and tagged mentions.
+    // Preload profiles for all participants and `p`-tagged mentions.
     final allPubkeys = useMemoized(() {
       final pks = <String>{
         post.pubkey.toLowerCase(),
-        ...post.mentionPubkeys.map((pubkey) => pubkey.toLowerCase()),
+        ...post.addressedPubkeys.map((pubkey) => pubkey.toLowerCase()),
       };
       for (final reply in replies) {
         pks
           ..add(reply.pubkey.toLowerCase())
-          ..addAll(reply.mentionPubkeys.map((pubkey) => pubkey.toLowerCase()));
+          ..addAll(
+            reply.addressedPubkeys.map((pubkey) => pubkey.toLowerCase()),
+          );
       }
       return pks.toList()..sort();
     }, [post, replies]);
@@ -319,6 +323,7 @@ class _ThreadContent extends HookConsumerWidget {
           ComposeBar(
             channelId: channelId,
             hintText: 'Reply to this post\u2026',
+            textStyle: messageBodyTextStyle,
             onSend:
                 (
                   content,
@@ -350,17 +355,27 @@ class _OriginalPost extends ConsumerWidget {
         ref.read(userCacheProvider.notifier).get(pk);
     final displayName = watchChannelIdentityLabel(ref, post.channelId, pk);
 
-    final userCache = ref.watch(userCacheProvider);
+    // Watch only profiles referenced by this post, so one arriving profile
+    // doesn't rebuild every post on screen.
+    final mentionProfiles = <String, UserProfile>{
+      for (final pubkey in post.mentionPubkeys)
+        pubkey.toLowerCase(): ?ref.watch(
+          userCacheProvider.select((cache) => cache[pubkey.toLowerCase()]),
+        ),
+    };
     final agentMentionPubkeys = agentPubkeysWithProfileOwners(
       knownAgentPubkeys: ref.watch(agentMentionPubkeysProvider(post.channelId)),
       profileOwnedAgentPubkeys: [
-        for (final profile in userCache.values)
+        for (final profile in mentionProfiles.values)
           if (profile.ownerPubkey != null) profile.pubkey,
       ],
     );
     final mentionNames = mentionNamesWithDirectoryLabels(
       mentionPubkeys: post.mentionPubkeys,
-      profileMentionNames: _buildMentionNames(post.mentionPubkeys, userCache),
+      profileMentionNames: _buildMentionNames(
+        post.mentionPubkeys,
+        mentionProfiles,
+      ),
       directoryDisplayNames: ref.watch(agentDirectoryDisplayNamesProvider),
       agentMentionPubkeys: agentMentionPubkeys,
     );
@@ -388,7 +403,9 @@ class _OriginalPost extends ConsumerWidget {
                   profile: profile,
                   pubkey: post.pubkey,
                   radius: 16,
-                  isAgent: agentMentionPubkeys.contains(pk),
+                  isAgent:
+                      agentMentionPubkeys.contains(pk) ||
+                      profile?.ownerPubkey != null,
                 ),
               ),
               const SizedBox(width: Grid.xxs),
@@ -428,19 +445,22 @@ class _OriginalPost extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: Grid.xxs),
-          MessageContent(
-            content: post.content,
-            mentionNames: mentionNames,
-            mentionLabels: mentionLabels,
-            agentMentionPubkeys: agentMentionPubkeys,
-            tags: post.tags,
-            baseStyle: messageBodyTextStyle.copyWith(
-              color: context.colors.onSurface,
-            ),
-            onMentionTap: (pubkey) => showUserProfileSheet(
-              context,
-              pubkey,
-              names: channelIdentityNamesProvider(post.channelId),
+          IdentityLinkChannel(
+            channelId: post.channelId,
+            child: MessageContent(
+              content: post.content,
+              mentionNames: mentionNames,
+              mentionLabels: mentionLabels,
+              agentMentionPubkeys: agentMentionPubkeys,
+              tags: post.tags,
+              baseStyle: messageBodyTextStyle.copyWith(
+                color: context.colors.onSurface,
+              ),
+              onMentionTap: (pubkey) => showUserProfileSheet(
+                context,
+                pubkey,
+                names: channelIdentityNamesProvider(post.channelId),
+              ),
             ),
           ),
         ],
@@ -470,17 +490,27 @@ class _ReplyRow extends ConsumerWidget {
         ref.read(userCacheProvider.notifier).get(pk);
     final displayName = watchChannelIdentityLabel(ref, channelId, pk);
 
-    final userCache = ref.watch(userCacheProvider);
+    // Watch only profiles referenced by this reply, so one arriving profile
+    // doesn't rebuild every reply on screen.
+    final mentionProfiles = <String, UserProfile>{
+      for (final pubkey in reply.mentionPubkeys)
+        pubkey.toLowerCase(): ?ref.watch(
+          userCacheProvider.select((cache) => cache[pubkey.toLowerCase()]),
+        ),
+    };
     final agentMentionPubkeys = agentPubkeysWithProfileOwners(
       knownAgentPubkeys: ref.watch(agentMentionPubkeysProvider(channelId)),
       profileOwnedAgentPubkeys: [
-        for (final profile in userCache.values)
+        for (final profile in mentionProfiles.values)
           if (profile.ownerPubkey != null) profile.pubkey,
       ],
     );
     final mentionNames = mentionNamesWithDirectoryLabels(
       mentionPubkeys: reply.mentionPubkeys,
-      profileMentionNames: _buildMentionNames(reply.mentionPubkeys, userCache),
+      profileMentionNames: _buildMentionNames(
+        reply.mentionPubkeys,
+        mentionProfiles,
+      ),
       directoryDisplayNames: ref.watch(agentDirectoryDisplayNamesProvider),
       agentMentionPubkeys: agentMentionPubkeys,
     );
@@ -511,7 +541,9 @@ class _ReplyRow extends ConsumerWidget {
                   profile: profile,
                   pubkey: reply.pubkey,
                   radius: 12,
-                  isAgent: agentMentionPubkeys.contains(pk),
+                  isAgent:
+                      agentMentionPubkeys.contains(pk) ||
+                      profile?.ownerPubkey != null,
                 ),
               ),
               const SizedBox(width: Grid.xxs),
@@ -566,19 +598,22 @@ class _ReplyRow extends ConsumerWidget {
           ),
           Padding(
             padding: const EdgeInsets.only(left: 32, top: Grid.half),
-            child: MessageContent(
-              content: reply.content,
-              mentionNames: mentionNames,
-              mentionLabels: mentionLabels,
-              agentMentionPubkeys: agentMentionPubkeys,
-              tags: reply.tags,
-              baseStyle: messageBodyTextStyle.copyWith(
-                color: context.colors.onSurface,
-              ),
-              onMentionTap: (pubkey) => showUserProfileSheet(
-                context,
-                pubkey,
-                names: channelIdentityNamesProvider(channelId),
+            child: IdentityLinkChannel(
+              channelId: channelId,
+              child: MessageContent(
+                content: reply.content,
+                mentionNames: mentionNames,
+                mentionLabels: mentionLabels,
+                agentMentionPubkeys: agentMentionPubkeys,
+                tags: reply.tags,
+                baseStyle: messageBodyTextStyle.copyWith(
+                  color: context.colors.onSurface,
+                ),
+                onMentionTap: (pubkey) => showUserProfileSheet(
+                  context,
+                  pubkey,
+                  names: channelIdentityNamesProvider(channelId),
+                ),
               ),
             ),
           ),
@@ -608,7 +643,7 @@ class _ReplyRow extends ConsumerWidget {
             child: SheetActionSection(
               children: [
                 ListTile(
-                  leading: const Icon(BuzzIcons.copy),
+                  leading: const AppListRowIcon(BuzzIcons.copy),
                   title: const Text('Copy text'),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
@@ -617,7 +652,7 @@ class _ReplyRow extends ConsumerWidget {
                 ),
                 if (isOwn)
                   ListTile(
-                    leading: Icon(
+                    leading: AppListRowIcon(
                       BuzzIcons.trash2,
                       color: sheetContext.colors.error,
                     ),

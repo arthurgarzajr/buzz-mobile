@@ -54,6 +54,7 @@ void main() {
         'chat',
         'Plan my trip',
         agent,
+        project: 'workspace-deleted-since-drafting',
         initialMessage: message,
       );
       Future<String> send(MeChatCreation intent) => intent.complete(
@@ -363,6 +364,7 @@ class _MessageRelay extends RelaySessionNotifier {
   Future<NostrEvent> publish(
     NostrEvent event, {
     Duration timeout = const Duration(seconds: 8),
+    Future<bool> Function()? mayPublish,
   }) async {
     attempts.add(event.id);
     messages[event.id] = event;

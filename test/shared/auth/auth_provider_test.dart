@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
@@ -10,13 +11,102 @@ import 'package:buzz/shared/auth/auth_provider.dart';
 import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/community/community_provider.dart';
 import 'package:buzz/shared/community/community_storage.dart';
+import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
 import 'package:buzz/shared/push/push_bridge.dart';
+import 'package:buzz/shared/outbox/text_outbox_store.dart';
 
 import '../community/community_storage_test.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+  test(
+    'startup retains queued sends for memberships this build hides',
+    () async {
+      final secure = FakeSecureStorage();
+      final storage = CommunityStorage(secure: secure);
+      final keys = nostr.Keys.generate();
+      final shown = Community.create(
+        name: 'Shown',
+        relayUrl: 'https://shown.example',
+        nsec: keys.nsec,
+      );
+      final hidden = Community.create(
+        name: 'Hidden',
+        relayUrl: 'https://hidden.example',
+        pubkey: keys.public,
+        nsec: 'unreadable',
+      );
+      final unknown = Community.create(
+        name: 'Unknown signer',
+        relayUrl: 'https://unknown.example',
+      );
+      await storage.saveAll([shown, hidden, unknown]);
+      final restricted = CommunityStorage(
+        secure: secure,
+        visible: (community) => community.id == shown.id,
+      );
+      final directory = await Directory.systemTemp.createTemp('outbox-auth');
+      addTearDown(() => directory.delete(recursive: true));
+      final outbox = TextOutboxStore(directory: () async => directory);
+      addTearDown(outbox.close);
+      final hiddenScope = (communityId: hidden.id, pubkey: keys.public);
+      final unknownScope = (communityId: unknown.id, pubkey: keys.public);
+      final orphan = (communityId: 'removed-community', pubkey: keys.public);
+      final wrongSigner = (communityId: hidden.id, pubkey: 'a' * 64);
+      for (final scope in [hiddenScope, unknownScope, orphan, wrongSigner]) {
+        await outbox.enqueue(scope, '${scope.communityId}:${scope.pubkey}', (
+          channelId: 'channel',
+          parentId: null,
+          rootId: null,
+          text: 'a saved message',
+          content: 'a saved message',
+          recipients: const [],
+          tags: const [],
+          implicitSoloAgent: null,
+          personal: false,
+        ));
+      }
+
+      // Sign-in must not wait for the sweep's disk work.
+      final disk = Completer<void>();
+      final launch = TextOutboxStore(
+        directory: () async {
+          await disk.future;
+          return directory;
+        },
+      );
+      addTearDown(launch.close);
+      final container = ProviderContainer(
+        overrides: [
+          communityStorageProvider.overrideWithValue(restricted),
+          textOutboxStoreProvider.overrideWithValue(launch),
+        ],
+      );
+      addTearDown(container.dispose);
+      expect(
+        (await container.read(authProvider.future)).community?.id,
+        shown.id,
+      );
+      var swept = false;
+      unawaited(launch.reconciled.then((_) => swept = true));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(swept, isFalse);
+      disk.complete();
+      await launch.reconciled;
+      expect(
+        (await outbox.list(hiddenScope)).single.draft.text,
+        'a saved message',
+      );
+      expect(
+        (await outbox.list(unknownScope)).single.draft.text,
+        'a saved message',
+      );
+      expect(await outbox.list(orphan), isEmpty);
+      expect(await outbox.list(wrongSigner), isEmpty);
+    },
+  );
+
   test('waits for transition teardown before replacing credentials', () async {
     final storage = CommunityStorage(secure: FakeSecureStorage());
     final active = Community.create(
@@ -56,6 +146,32 @@ void main() {
       (await storage.loadAll()).map((community) => community.id),
       contains(replacement.id),
     );
+  });
+
+  test('signing in names the new member at once', () async {
+    final storage = CommunityStorage(secure: FakeSecureStorage());
+    final reporter = _MemberRecorder();
+    final keys = nostr.Keys.generate();
+    final container = ProviderContainer(
+      overrides: [
+        communityStorageProvider.overrideWithValue(storage),
+        diagnosticReporterProvider.overrideWithValue(reporter),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(authProvider.future);
+
+    await container
+        .read(authProvider.notifier)
+        .authenticateWithCommunity(
+          Community.create(
+            name: 'One',
+            relayUrl: 'https://one.example',
+            nsec: keys.nsec,
+          ),
+        );
+
+    expect(reporter.member, keys.public);
   });
 
   test(
@@ -383,4 +499,12 @@ void main() {
     expect(auth.community?.id, valid.id);
     expect(await storage.loadActiveId(), valid.id);
   });
+}
+
+class _MemberRecorder extends NoopDiagnosticReporter {
+  @override
+  String? member;
+
+  @override
+  void setMember(String? pubkey) => member = pubkey;
 }
