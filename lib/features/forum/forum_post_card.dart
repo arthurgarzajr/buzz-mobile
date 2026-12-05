@@ -11,6 +11,7 @@ import '../../shared/widgets/avatar_image.dart';
 import '../../shared/widgets/modal_presentation.dart';
 import '../channels/channel_identity_names_provider.dart';
 import '../channels/message_content.dart';
+import '../channels/message_mention_pill.dart';
 import '../../shared/profile/user_cache_provider.dart';
 import '../profile/user_profile_sheet.dart';
 import '../../shared/profile/user_profile.dart';
@@ -38,7 +39,7 @@ class ForumPostCard extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final mentionPubkeys = useMemoized(
       () =>
-          post.mentionPubkeys.map((pubkey) => pubkey.toLowerCase()).toSet()
+          post.addressedPubkeys.map((pubkey) => pubkey.toLowerCase()).toSet()
             ..remove(post.pubkey.toLowerCase()),
       [post],
     );
@@ -59,30 +60,24 @@ class ForumPostCard extends HookConsumerWidget {
     final isAgent =
         ref.watch(agentMentionPubkeysProvider(post.channelId)).contains(pk) ||
         profile?.ownerPubkey != null;
-    final profileMentionNames = ref.watch(
-      userCacheProvider.select(
-        (cache) => _buildMentionNames(post.mentionPubkeys, cache),
-      ),
-    );
-    final profileOwnedMentionPubkeys = ref.watch(
-      userCacheProvider.select(
-        (cache) =>
-            (post.mentionPubkeys
-                    .where(
-                      (pubkey) =>
-                          cache[pubkey.toLowerCase()]?.ownerPubkey != null,
-                    )
-                    .map((pubkey) => pubkey.toLowerCase())
-                    .toList()
-                  ..sort())
-                .join('\u0000'),
-      ),
+    // Watch only profiles referenced by this post, so one arriving profile
+    // doesn't rebuild every post on screen.
+    final mentionProfiles = <String, UserProfile>{
+      for (final pubkey in post.mentionPubkeys)
+        pubkey.toLowerCase(): ?ref.watch(
+          userCacheProvider.select((cache) => cache[pubkey.toLowerCase()]),
+        ),
+    };
+    final profileMentionNames = _buildMentionNames(
+      post.mentionPubkeys,
+      mentionProfiles,
     );
     final agentMentionPubkeys = agentPubkeysWithProfileOwners(
       knownAgentPubkeys: ref.watch(agentMentionPubkeysProvider(post.channelId)),
-      profileOwnedAgentPubkeys: profileOwnedMentionPubkeys.isEmpty
-          ? const <String>[]
-          : profileOwnedMentionPubkeys.split('\u0000'),
+      profileOwnedAgentPubkeys: [
+        for (final profile in mentionProfiles.values)
+          if (profile.ownerPubkey != null) profile.pubkey,
+      ],
     );
     final mentionNames = mentionNamesWithDirectoryLabels(
       mentionPubkeys: post.mentionPubkeys,
@@ -196,14 +191,17 @@ class ForumPostCard extends HookConsumerWidget {
                 child: IgnorePointer(
                   child: SingleChildScrollView(
                     physics: const NeverScrollableScrollPhysics(),
-                    child: MessageContent(
-                      content: preview,
-                      mentionNames: mentionNames,
-                      mentionLabels: mentionLabels,
-                      agentMentionPubkeys: agentMentionPubkeys,
-                      tags: post.tags,
-                      baseStyle: messageBodyTextStyle.copyWith(
-                        color: context.colors.onSurface,
+                    child: IdentityLinkChannel(
+                      channelId: post.channelId,
+                      child: MessageContent(
+                        content: preview,
+                        mentionNames: mentionNames,
+                        mentionLabels: mentionLabels,
+                        agentMentionPubkeys: agentMentionPubkeys,
+                        tags: post.tags,
+                        baseStyle: messageBodyTextStyle.copyWith(
+                          color: context.colors.onSurface,
+                        ),
                       ),
                     ),
                   ),
@@ -276,7 +274,7 @@ class ForumPostCard extends HookConsumerWidget {
             child: SheetActionSection(
               children: [
                 ListTile(
-                  leading: const Icon(BuzzIcons.copy),
+                  leading: const AppListRowIcon(BuzzIcons.copy),
                   title: const Text('Copy text'),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
@@ -285,7 +283,7 @@ class ForumPostCard extends HookConsumerWidget {
                 ),
                 if (isOwn && onDelete != null)
                   ListTile(
-                    leading: Icon(
+                    leading: AppListRowIcon(
                       BuzzIcons.trash2,
                       color: sheetContext.colors.error,
                     ),

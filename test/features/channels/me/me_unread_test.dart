@@ -1,9 +1,10 @@
+import '../../../helpers/widget_helpers.dart';
+
 import 'dart:async';
 
 import 'package:buzz/features/channels/channel_typing_provider.dart';
 import 'package:buzz/features/channels/me/solo_working_dots.dart';
 import 'package:buzz/shared/mentions/agent_identity_provider.dart';
-import 'package:buzz/features/channels/default_agent_launcher.dart';
 import 'package:buzz/features/agents/agents_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,7 +16,6 @@ import 'package:buzz/features/channels/me/me_page.dart';
 import 'package:buzz/features/channels/me/me_unread_provider.dart';
 import 'package:buzz/features/channels/unread_badge/observed_unread_event.dart';
 import 'package:buzz/features/home/home_page.dart';
-import 'package:buzz/features/home/messages_filters.dart';
 import 'package:buzz/shared/me/me_assistants.dart';
 import 'package:buzz/shared/me/me_groups.dart';
 import 'package:buzz/shared/me/me_sync.dart';
@@ -62,7 +62,6 @@ class _Channels extends ChannelsNotifier {
           rootId: 'root',
           highPriority: false,
           countsTowardBadge: true,
-          countsTowardAppBadge: false,
         ),
       },
   };
@@ -97,6 +96,13 @@ class _Reads extends ReadStateNotifier {
     pubkey: 'owner',
     contexts: empty ? {} : {'solo': 10},
     version: 0,
+  );
+  void failLoading() => state = ReadStateState(
+    isReady: true,
+    loadPending: true,
+    pubkey: state.pubkey,
+    contexts: state.contexts,
+    version: state.version + 1,
   );
   void finishLoading() => state = ReadStateState(
     isReady: true,
@@ -186,7 +192,7 @@ void main() {
         );
         expect(
           tester.widget<Text>(find.text('Project')).style?.color,
-          dark ? const Color(0xFFC7C7C7) : const Color(0xFF525252),
+          Theme.of(tester.element(find.text('Project'))).colorScheme.onSurface,
         );
         expect(find.bySemanticsLabel('Project, unread'), findsNothing);
         typing.show([const TypingEntry(pubkey: 'human', expiresAtMs: 999999)]);
@@ -234,6 +240,29 @@ void main() {
       },
     );
   }
+
+  test('a saved mark still badges Solo after a failed load', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final reads = _Reads();
+    final container = ProviderContainer(
+      overrides: [
+        savedPrefsProvider.overrideWithValue(prefs),
+        channelsProvider.overrideWith(_Channels.new),
+        readStateProvider.overrideWith(() => reads),
+        meGroupsProvider.overrideWith((ref) => Stream.value(organization)),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.listen(channelsProvider, (_, _) {});
+    await container.read(channelsProvider.future);
+    container.read(readStateProvider);
+    reads.failLoading();
+    container.listen(meUnreadChannelIdsProvider, (_, _) {});
+    await container.pump();
+    expect(container.read(meUnreadChannelIdsProvider), {'solo'});
+    expect(container.read(readStateProvider).effectiveTimestamp('solo'), 10);
+  });
 
   for (final duringSeed in [false, true]) {
     test(
@@ -331,9 +360,6 @@ void main() {
                   return HomePage(
                     onAgents: showAgents,
                     openBestieConversation: (_, _, _) async {},
-                    defaultAgentBuilder: (context) => DefaultAgentLauncher(
-                      onChooseAgent: () => showAgents(context),
-                    ),
                     settingsPageBuilder: (_) => const SizedBox(),
                     mePageBuilder: (_, action, workspace) => MePage(
                       sliver: true,
@@ -346,17 +372,11 @@ void main() {
             ),
           ),
         );
+        WidgetHelpers.selectMessagesTab(tester);
         await tester.pumpAndSettle();
         final container = ProviderScope.containerOf(
           tester.element(find.byType(HomePage)),
         );
-        await tester.tap(
-          find.descendant(
-            of: find.byType(MessagesFilters),
-            matching: find.text('Team'),
-          ),
-        );
-        await tester.pumpAndSettle();
         if (loading) {
           expect(container.read(meUnreadChannelIdsProvider), isEmpty);
           expect(find.bySemanticsLabel('Solo, unread'), findsNothing);
@@ -365,6 +385,13 @@ void main() {
             isNull,
           );
           channels.reply();
+          await tester.pumpAndSettle();
+          expect(container.read(meUnreadChannelIdsProvider), isEmpty);
+          expect(
+            container.read(readStateProvider).effectiveTimestamp('solo'),
+            isNull,
+          );
+          reads.failLoading();
           await tester.pumpAndSettle();
           expect(container.read(meUnreadChannelIdsProvider), isEmpty);
           expect(
@@ -380,15 +407,14 @@ void main() {
         }
         expect(container.read(meUnreadChannelIdsProvider), {'solo'});
         expect(find.bySemanticsLabel('Solo, unread'), findsNothing);
-        expect(find.text('solo').hitTestable(), findsNothing);
-        await tester.tap(find.text('Solo'));
-        await tester.pumpAndSettle();
         expect(
           tester.widget<Text>(find.text('solo')).style?.fontWeight,
           FontWeight.w600,
         );
         expect(find.bySemanticsLabel('solo, unread'), findsOneWidget);
-        await tester.tap(find.text('Project'));
+        expect(find.text('Project'), findsOneWidget);
+        expect(find.bySemanticsLabel('See all Project'), findsOneWidget);
+        await tester.tap(find.text('Unread'));
         await tester.pumpAndSettle();
         expect(find.text('solo').hitTestable(), findsNothing);
         expect(
@@ -397,17 +423,12 @@ void main() {
         );
         reads.read('msg:reply', channels.timestamp);
         await tester.pumpAndSettle();
+        expect(find.text('Project'), findsOneWidget);
+        expect(find.text('Unread'), findsNothing);
         expect(
           find.byKey(const ValueKey('solo-section-unread-Project')),
           findsNothing,
         );
-        await tester.tap(
-          find.descendant(
-            of: find.byType(MessagesFilters),
-            matching: find.text('Team'),
-          ),
-        );
-        await tester.pumpAndSettle();
         expect(find.bySemanticsLabel('Solo, unread'), findsNothing);
         channels.reply();
         await tester.pumpAndSettle();

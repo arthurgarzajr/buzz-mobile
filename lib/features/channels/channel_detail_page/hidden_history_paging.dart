@@ -14,13 +14,17 @@ const _maxAutoOlderPages = 5;
 Widget? _useHiddenHistoryPaging({
   required BuildContext context,
   required bool noRows,
+  required bool relayHistoryReady,
   required List<TimelineMessage> loaded,
   required ChannelMessagesNotifier notifier,
   required ValueNotifier<bool> isLoadingOlder,
   required ObjectRef<bool> olderFetchPaused,
 }) {
   final active =
-      noRows && !notifier.reachedOldest && loaded.any(isHiddenMembershipNotice);
+      relayHistoryReady &&
+      noRows &&
+      !notifier.reachedOldest &&
+      loaded.any(isHiddenMembershipNotice);
   final autoPages = useRef(0);
   final resume = useState(0);
   if (!active) autoPages.value = 0;
@@ -82,12 +86,22 @@ class _LoadEarlierButton extends StatelessWidget {
 }
 
 /// Whether the oldest loaded row is wholly on screen, leaving nothing to
-/// scroll toward older history.
-bool _oldestRowFits(Iterable<ItemPosition> positions, int rowCount) =>
+/// scroll toward older history. A deep-link target above unloaded history
+/// can be held on screen while newer rows run below it; older pages land
+/// below it, so the rows only fit when the newest row is on screen too.
+bool _historyFits(
+  Iterable<ItemPosition> positions,
+  List<List<MainTimelineEntry>> rows,
+  ChannelMessagesNotifier notifier,
+) =>
+    // A reconnect's re-read refuses older pages until it lands.
+    !notifier.isCatchingUp &&
     positions.any(
       (position) =>
-          position.index == rowCount - 1 && position.itemTrailingEdge <= 1,
-    );
+          position.index == rows.length - 1 && position.itemTrailingEdge <= 1,
+    ) &&
+    (!notifier.isDetachedTarget(rows.first.first.message.id) ||
+        positions.any((position) => position.index == 0));
 
 /// History that fits the viewport can't be scrolled (Android clamping), so
 /// while the loaded rows [fits] the viewport and the user hasn't [scrolled],

@@ -11,6 +11,7 @@ class _MessageList extends HookConsumerWidget {
   final List<TimelineMessage> allMessages;
   final String? initialMessageId;
   final String? initialThreadRootId;
+  final bool focusComposer;
   final InitialThreadRouteBehavior initialThreadRouteBehavior;
   final Set<String> initialOrdinaryUnreadMessageIds;
   final String? initialOldestOrdinaryUnreadMessageId;
@@ -19,6 +20,7 @@ class _MessageList extends HookConsumerWidget {
   final String channelId;
   final String? welcomeAgent;
   final ChannelMessagesNotifier notifier;
+  final bool relayHistoryReady;
   final bool isDm;
   final bool flat;
   final String? currentPubkey;
@@ -37,6 +39,7 @@ class _MessageList extends HookConsumerWidget {
     required this.stickyDateHeaderState,
     required this.allMessages,
     required this.initialMessageId,
+    this.focusComposer = false,
     required this.initialThreadRootId,
     required this.initialThreadRouteBehavior,
     required this.initialOrdinaryUnreadMessageIds,
@@ -46,6 +49,7 @@ class _MessageList extends HookConsumerWidget {
     required this.channelId,
     this.welcomeAgent,
     required this.notifier,
+    required this.relayHistoryReady,
     required this.isDm,
     required this.flat,
     required this.currentPubkey,
@@ -61,9 +65,7 @@ class _MessageList extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final handoff = useAgentReplyHandoffs(channelId, inlineTyping, allMessages);
     final displayedTyping = handoff.typing;
-    final workingAgents = {
-      for (final agents in threadWorking.values) ...agents,
-    };
+    final workingAgents = {for (final ids in threadWorking.values) ...ids};
     final appView = View.of(context);
     final localSendAnimations = ref.watch(
       localMessageSendAnimationProvider(channelId),
@@ -77,6 +79,7 @@ class _MessageList extends HookConsumerWidget {
     final navigatingOldest = useRef(false);
     final olderFetchPaused = useRef(false);
     final viewportFillPages = useRef(0);
+    final checkOlderPages = useRef<VoidCallback?>(null);
     final boundaryFetchInFlight = useRef(false);
     final showLoadEarlier = useState(false);
     final oldestNavigationGeneration = useRef(0);
@@ -100,8 +103,10 @@ class _MessageList extends HookConsumerWidget {
     final latestEntryId = entries.isEmpty ? null : entries.last.message.id;
     final previousLatestEntryId = useRef<String?>(null);
     final observedLocalSendIds = useRef(localSendAnimations.keys.toSet());
-    final didOpenInitialThread = useRef(false);
     final didJumpToInitialMessage = useRef(false);
+    // The target's last placed index. Releasing also ends a pending jump.
+    final initialMessageAnchor = useRef<int?>(null);
+    final initialMessagePlacement = useRef(0);
     final isUnreadNavigationDismissed = useState(false);
     final detachedWhileUnreadShown = useRef(false);
     final oldestUnreadMessageId = useState<String?>(null);
@@ -156,10 +161,10 @@ class _MessageList extends HookConsumerWidget {
         dayStartByReversedIndex[reversedIndex] = currentDayStartIndex;
       }
     }
-
     useEffect(
       () {
-        if (!hasInitialUnread ||
+        if (!relayHistoryReady ||
+            !hasInitialUnread ||
             hasUnreadDeepLink ||
             oldestUnreadMessageId.value != null ||
             unreadBoundaryLoadFailed.value ||
@@ -241,6 +246,7 @@ class _MessageList extends HookConsumerWidget {
         initialForcedUnreadMessageIds,
         entries.length,
         allMessages.length, // A page of hidden notices adds no entry.
+        relayHistoryReady,
         notifier.reachedOldest,
         unreadBoundaryLoadFailed.value,
       ],
@@ -408,8 +414,14 @@ class _MessageList extends HookConsumerWidget {
       }
     }
 
+    void releaseInitialMessage() {
+      didJumpToInitialMessage.value = true;
+      initialMessageAnchor.value = null;
+    }
+
     void scrollToLatest({String? targetMessageId}) {
       if (!itemScrollController.isAttached || isAutoScrolling.value) return;
+      releaseInitialMessage();
       isAutoScrolling.value = true;
       followsLatest.value = true;
       hasUserScrolled.value = false;
@@ -436,6 +448,7 @@ class _MessageList extends HookConsumerWidget {
         return;
       }
       isUnreadNavigationDismissed.value = true;
+      releaseInitialMessage();
       followsLatest.value = false;
       hasUserScrolled.value = false;
       isAtLatest.value = false;
@@ -453,10 +466,7 @@ class _MessageList extends HookConsumerWidget {
     }
 
     bool latestIsAtBoundary() {
-      // In this reversed list, item 0's leading edge is the visible bottom
-      // boundary above the composer. Being merely visible is not enough: a
-      // user who has pulled a tall newest row away from that boundary must not
-      // snap back on live updates.
+      // Item 0's leading edge meets the composer; a row pulled off it stays.
       final boundary = latestAlignment();
       return itemPositionsListener.itemPositions.value.any(
         (position) =>
@@ -548,12 +558,12 @@ class _MessageList extends HookConsumerWidget {
           } else if (!followsLatest.value && isAtLatest.value) {
             isAtLatest.value = false;
           }
-
+          if (!relayHistoryReady) return;
           final oldestVisible = positions
               .map((position) => position.index)
               .reduce((a, b) => a > b ? a : b);
           final (:fills, :offerLoadEarlier) = _viewportFill(
-            fits: _oldestRowFits(positions, displayEntries.length),
+            fits: _historyFits(positions, displayEntries, notifier),
             scrolled: hasUserScrolled.value,
             busy: boundaryFetchInFlight.value || isLoadingOlder.value,
             pages: viewportFillPages.value,
@@ -585,6 +595,7 @@ class _MessageList extends HookConsumerWidget {
           );
         }
 
+        checkOlderPages.value = onPositionsChanged;
         itemPositionsListener.itemPositions.addListener(onPositionsChanged);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!disposed && context.mounted) onPositionsChanged();
@@ -602,11 +613,30 @@ class _MessageList extends HookConsumerWidget {
         itemPositionsListener,
         appBarTitleContentHeight,
         composerBottomInset,
+        relayHistoryReady,
         showUnreadNavigation,
         stickyDateHeaderState,
       ],
     );
 
+    final appInUse = isAppInUse(useAppLifecycleState());
+    final readStateReady = ref.watch(
+      readStateProvider.select((state) => state.isReady),
+    );
+    final route = ModalRoute.of(context);
+    final readingActive =
+        readStateReady &&
+        appInUse &&
+        (route?.isCurrent ?? true) &&
+        ConversationPaneScope.isActiveOf(context);
+    // The page's own message actions sheet leaves its rows shown, so a mark
+    // unread made from it holds after it closes.
+    final clearCovered = useClearsCoveredUnread(
+      ref,
+      active:
+          readingActive ||
+          (readStateReady && appInUse && isMessageActionsSheetOpen(route)),
+    );
     void readVisibleRows() {
       final readState = ref.read(readStateProvider);
       final viewportHeight = timelineViewportHeight.value;
@@ -651,8 +681,10 @@ class _MessageList extends HookConsumerWidget {
             (position) =>
                 position.index == 0 && position.itemLeadingEdge >= bottomEdge,
           );
+      // Displaying a row ends its device-local unread before it is read.
+      final endCatchUp = clearCovered(visible);
       final marks = readingMarks(
-        readState: readState,
+        readState: ref.read(readStateProvider),
         channelId: channelId,
         isDm: isDm,
         currentPubkey: currentPubkey,
@@ -660,6 +692,7 @@ class _MessageList extends HookConsumerWidget {
         visible: visible,
         bottom: atBottom ? latest : null,
         flat: flat,
+        onCatchUp: endCatchUp,
       );
       final notifier = ref.read(readStateProvider.notifier);
       // Reading to the bottom ends a manual "mark unread" on the channel.
@@ -671,19 +704,9 @@ class _MessageList extends HookConsumerWidget {
       }
     }
 
-    // Reading starts once the timeline holds still for the dwell while this
-    // page is in front and the app is in use.
-    final appInUse = isAppInUse(useAppLifecycleState());
-    final readStateReady = ref.watch(
-      readStateProvider.select((state) => state.isReady),
-    );
     useReadingDwell(
       positions: itemPositionsListener.itemPositions,
-      active:
-          readStateReady &&
-          appInUse &&
-          (ModalRoute.of(context)?.isCurrent ?? true) &&
-          ConversationPaneScope.isActiveOf(context),
+      active: readingActive,
       onDwell: readVisibleRows,
       keys: [channelId, readingContentKey(allMessages), navigationBottomInset],
     );
@@ -722,58 +745,36 @@ class _MessageList extends HookConsumerWidget {
       };
     }, [appView, itemScrollController]);
 
+    _useInitialThreadRoute(context, ref);
+
+    // Pages and live posts move the target's index; re-place it until released.
+    final initialTargetIndex = reversedIndexOf(initialMessageId);
     useEffect(() {
-      if (initialThreadRootId == null || didOpenInitialThread.value) {
+      final placed = initialMessageAnchor.value;
+      if (initialThreadRootId != null ||
+          initialTargetIndex == null ||
+          (didJumpToInitialMessage.value &&
+              (placed == null || placed == initialTargetIndex))) {
         return null;
       }
-      final threadHead = allMessages
-          .where((message) => message.id == initialThreadRootId)
-          .firstOrNull;
-      if (threadHead == null) return null;
-      didOpenInitialThread.value = true;
+      final placement = ++initialMessagePlacement.value;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!context.mounted || ModalRoute.of(context)?.isCurrent != true) {
+        if (placement != initialMessagePlacement.value ||
+            !context.mounted ||
+            !itemScrollController.isAttached ||
+            (didJumpToInitialMessage.value &&
+                initialMessageAnchor.value == null)) {
           return;
         }
-        final route = MaterialPageRoute<void>(
-          builder: (_) => ThreadDetailPage(
-            threadHead: threadHead,
-            allMessages: allMessages,
-            channelId: channelId,
-            currentPubkey: currentPubkey,
-            isMember: isMember,
-            isArchived: isArchived,
-            initialMessageId: initialMessageId,
-          ),
-        );
-        final navigator = Navigator.of(context);
-        switch (initialThreadRouteBehavior) {
-          case InitialThreadRouteBehavior.push:
-            navigator.push(route);
-          case InitialThreadRouteBehavior.replaceCurrentRoute:
-            navigator.pushReplacement(route);
-        }
-      });
-      return null;
-    }, [initialThreadRootId, allMessages, initialThreadRouteBehavior]);
-
-    useEffect(() {
-      final targetIndex = reversedIndexOf(initialMessageId);
-      if (initialThreadRootId != null ||
-          targetIndex == null ||
-          didJumpToInitialMessage.value) {
-        return null;
-      }
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!context.mounted || !itemScrollController.isAttached) return;
         didJumpToInitialMessage.value = true;
+        initialMessageAnchor.value = initialTargetIndex;
         followsLatest.value = false;
         hasUserScrolled.value = false;
         isAtLatest.value = false;
-        itemScrollController.jumpTo(index: targetIndex, alignment: 0.35);
+        itemScrollController.jumpTo(index: initialTargetIndex, alignment: 0.35);
       });
       return null;
-    }, [initialMessageId, initialThreadRootId, entries.length]);
+    }, [initialMessageId, initialThreadRootId, initialTargetIndex]);
 
     useEffect(() {
       final previous = previousLatestEntryId.value;
@@ -798,6 +799,7 @@ class _MessageList extends HookConsumerWidget {
         return null;
       }
       if (localSendId != null) {
+        releaseInitialMessage();
         followsLatest.value = true;
         hasUserScrolled.value = false;
       }
@@ -826,11 +828,13 @@ class _MessageList extends HookConsumerWidget {
       notifier: notifier,
       itemScrollController: itemScrollController,
       displayCount: displayEntries.length,
+      relayHistoryReady: relayHistoryReady,
       isLoadingOlder: isLoadingOlder,
       navigatingOldest: navigatingOldest,
       olderFetchPaused: olderFetchPaused,
       oldestNavigationGeneration: oldestNavigationGeneration,
       onStart: () {
+        releaseInitialMessage();
         followsLatest.value = false;
         hasUserScrolled.value = true;
         isAtLatest.value = false;
@@ -841,6 +845,7 @@ class _MessageList extends HookConsumerWidget {
     final hiddenHistory = _useHiddenHistoryPaging(
       context: context,
       noRows: entries.isEmpty,
+      relayHistoryReady: relayHistoryReady,
       loaded: allMessages,
       notifier: notifier,
       isLoadingOlder: isLoadingOlder,
@@ -854,9 +859,9 @@ class _MessageList extends HookConsumerWidget {
         alignment: Alignment.bottomCenter,
         child: Padding(
           padding: EdgeInsets.fromLTRB(
-            Grid.gutter,
+            messageListHorizontalGutter,
             0,
-            Grid.gutter,
+            messageListHorizontalGutter,
             composerBottomInset,
           ),
           child: _aboveHiddenHistory(
@@ -928,11 +933,16 @@ class _MessageList extends HookConsumerWidget {
             if (notification is UserScrollNotification &&
                 notification.direction != ScrollDirection.idle) {
               navigatingOldest.value = false;
+              releaseInitialMessage();
               oldestNavigationGeneration.value++;
               olderFetchPaused.value = false;
               viewportFillPages.value = 0;
               hasUserScrolled.value = true;
               followsLatest.value = false;
+              // A drag at a clamped older edge moves no positions.
+              if (notification.direction == ScrollDirection.reverse) {
+                checkOlderPages.value?.call();
+              }
               if (showUnreadNavigation) {
                 detachedWhileUnreadShown.value = true;
               }
@@ -954,8 +964,8 @@ class _MessageList extends HookConsumerWidget {
               itemPositionsListener: itemPositionsListener,
               reverse: true,
               padding: EdgeInsets.only(
-                left: Grid.gutter,
-                right: Grid.gutter,
+                left: messageListHorizontalGutter,
+                right: messageListHorizontalGutter,
                 top: _conversationHeaderHeight(
                   context,
                   titleContentHeight: appBarTitleContentHeight,
@@ -966,7 +976,6 @@ class _MessageList extends HookConsumerWidget {
                   displayEntries.length +
                   (isLoadingOlder.value || showLoadEarlier.value ? 1 : 0),
               itemBuilder: (context, index) {
-                // Loading indicator at the top (last index in reversed list).
                 if (index >= displayEntries.length && !isLoadingOlder.value) {
                   return _LoadEarlierButton(
                     onPressed: () {
@@ -999,9 +1008,8 @@ class _MessageList extends HookConsumerWidget {
                 final entry = entryGroup.first;
                 final message = entry.message;
 
-                // Day boundary check — applies to all messages including system.
-                // Compare with the change that dates the previous group (see
-                // the day index above).
+                // Day boundary for all messages, against the change that
+                // dates the previous group (see the day index above).
                 final prevEntry = chronIdx > 0
                     ? displayEntries[chronIdx - 1].first
                     : null;
