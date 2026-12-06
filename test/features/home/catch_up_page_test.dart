@@ -25,6 +25,7 @@ import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/unread_badge/observed_unread_event.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/features/home/catch_up_feed.dart';
+import 'package:buzz/shared/mentions/agent_identity_provider.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/shared/profile/user_profile.dart';
 import 'package:buzz/shared/read_state/read_state_provider.dart';
@@ -49,6 +50,9 @@ const author =
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const root = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
+const dmAgent =
+    'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd';
+
 const nestedParentId =
     'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
 
@@ -61,6 +65,11 @@ class _Profiles extends UserCacheNotifier {
   @override
   Map<String, UserProfile> build() => {
     author: const UserProfile(pubkey: author, displayName: 'Honey'),
+    dmAgent: const UserProfile(
+      pubkey: dmAgent,
+      displayName: 'Scout',
+      ownerPubkey: root,
+    ),
   };
 
   @override
@@ -102,6 +111,7 @@ Future<void> _openHome(
   bool forum = false,
   bool includeDm = false,
   bool groupDm = false,
+  bool agentInDm = false,
   List<InboxItem>? inbox,
   List<NostrEvent> history = const [],
   List<NostrEvent>? timeline,
@@ -121,7 +131,7 @@ Future<void> _openHome(
           FeedItem(
             id: threaded ? 'dm-reply' : 'DM',
             kind: 9,
-            pubkey: author,
+            pubkey: agentInDm && !threaded ? dmAgent : author,
             content: threaded ? 'Here is my reply' : 'Update in DM',
             createdAt: threaded ? 110 : 100,
             channelId: 'DM',
@@ -190,6 +200,7 @@ Future<void> _openHome(
             'mobile',
           ).overrideWith(() => _LoadedTimeline('mobile', timeline)),
         myPubkeyProvider.overrideWithValue(viewer),
+        if (agentInDm) knownAgentPubkeysProvider.overrideWithValue({dmAgent}),
         if (liveFeed != null)
           catchUpFeedProvider.overrideWith((ref) {
             liveFeed.addListener(ref.invalidateSelf);
@@ -227,6 +238,7 @@ Future<void> _openHome(
             forum: forum,
             includeDm: includeDm,
             groupDm: groupDm,
+            agentInDm: agentInDm,
             completeWindow: completeWindow,
           ),
         ),
