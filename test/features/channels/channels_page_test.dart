@@ -4761,9 +4761,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    // A screen reader hears the row as a button, and hears that it is unread.
     expect(
-      tester.getSemantics(find.byKey(const ValueKey('1'))).value,
-      'Unread',
+      tester.getSemantics(find.byKey(const ValueKey('1'))),
+      isSemantics(label: 'general', value: 'Unread', isButton: true),
     );
     expect(
       tester.widget<Text>(find.text('general')).style?.fontWeight,
@@ -4772,11 +4773,6 @@ void main() {
     expect(
       tester.widget<Text>(find.text('general')).style?.color,
       const Color(0xFFFFFFFF),
-    );
-    // A screen reader hears the row as a button, and hears that it is unread.
-    expect(
-      tester.getSemantics(find.byKey(const ValueKey('1'))),
-      isSemantics(label: 'general', value: 'Unread', isButton: true),
     );
 
     expect(
