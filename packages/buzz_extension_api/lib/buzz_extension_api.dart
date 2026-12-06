@@ -17,6 +17,10 @@ import 'package:flutter/widgets.dart';
 /// existing extension; members added with defaults do not change it.
 const int buzzExtensionApiVersion = 1;
 
+/// The most filters one [ExtensionHost.subscribe] call may pass, the limit
+/// the app's relay accepts for one subscription.
+const int maxExtensionFilters = 10;
+
 /// One extension compiled into the app.
 ///
 /// Implementations are usually `const` and stateless; per-session state
@@ -70,7 +74,8 @@ abstract class ExtensionHost {
   /// Historical matches, then live events, deduplicated by id, from the
   /// active identity's relay. All [filters] go to the relay as one
   /// subscription, so an event that matches several arrives once, and each
-  /// filter keeps its own [ExtensionFilter.limit].
+  /// filter keeps its own [ExtensionFilter.limit]. Passing more than
+  /// [maxExtensionFilters] filters throws an [ArgumentError] at once.
   ///
   /// Events are delivered as the relay sent them: the app does not verify
   /// their ids or signatures. Verify them before trusting an author.
@@ -84,9 +89,9 @@ abstract class ExtensionHost {
   /// an error or closed.
   ///
   /// Cancelling the subscription closes the relay subscription. The stream
-  /// survives reconnects: once stored events have been delivered, each filter
-  /// resumes from shortly before the newest event it matched instead of
-  /// fetching history again. It ends when the active identity changes, without
+  /// survives reconnects: once stored events have been delivered, it resumes
+  /// from shortly before the newest event it has seen instead of fetching
+  /// history again; live-only filters (`limit: 0`) are asked for as given. It ends when the active identity changes, without
   /// emitting anything still buffered for the previous identity: subscribe
   /// again after [identityChanges] emits.
   ///

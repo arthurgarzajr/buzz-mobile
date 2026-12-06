@@ -8,6 +8,7 @@ import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/home/home_page.dart';
 import 'package:buzz/features/home/messages_navigation_bar.dart';
 import 'package:buzz/features/activity/inbox_unread_provider.dart';
+import 'package:buzz/shared/extensions/app_extension_host.dart';
 import 'package:buzz/shared/extensions/extension_destination_button.dart';
 import 'package:buzz/shared/extensions/extension_registry.dart';
 import 'package:buzz/shared/me/default_agent.dart';
@@ -163,7 +164,10 @@ void main() {
     tester,
   ) async {
     final semantics = tester.ensureSemantics();
-    final relay = FakeRelay();
+    // The session's wall clock, which the test moves on to model a stream
+    // that stays live long after its newest event.
+    var wallOffset = Duration.zero;
+    final relay = FakeRelay(now: () => DateTime.now().add(wallOffset));
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     relay.seed([
       relay.sign(
@@ -192,30 +196,7 @@ void main() {
         ],
       ),
     ]);
-    SharedPreferences.setMockInitialValues({});
-    final prefs = await SharedPreferences.getInstance();
-    await tester.pumpWidget(
-      WidgetHelpers.testable(
-        overrides: [
-          ...relay.overrides,
-          savedPrefsProvider.overrideWithValue(prefs),
-          appLifecycleProvider.overrideWith(_Resumed.new),
-          buzzExtensionsProvider.overrideWithValue(const [_CounterExtension()]),
-        ],
-        child: Consumer(
-          builder: (context, ref, _) => Center(
-            child: Row(
-              children: [
-                for (final destination in ref.watch(
-                  extensionDestinationsProvider,
-                ))
-                  ExtensionDestinationButton(destination: destination),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
+    await _pumpCounterHost(tester, relay);
     await tester.pumpAndSettle();
 
     // The replay stalls partway and the connection drops; the reconnect's
@@ -256,6 +237,10 @@ void main() {
           {
             'kinds': [7],
             '#t': [_bonus],
+          },
+          {
+            'kinds': [5],
+            '#t': [_tally],
           },
           {
             'kinds': [9],
@@ -299,6 +284,9 @@ void main() {
     expect(find.text('Published ${twice.id} twice'), findsOneWidget);
     expect(find.text('Count: 6'), findsOneWidget);
 
+    // Nothing new arrives for 20 minutes while the stream stays live; the
+    // relay's answer to the next publish is the last thing it hears.
+    wallOffset = const Duration(minutes: 20);
     relay.rejectNext('blocked: not allowed');
     await tester.tap(find.text('Add'));
     await tester.pumpAndSettle();
@@ -310,22 +298,20 @@ void main() {
     await tester.tap(find.text('Add'));
     await tester.pumpAndSettle();
     expect(find.textContaining('Unavailable: Relay unavailable'), findsOne);
-    // Back online, the stream resumes shortly before the newest event it saw
-    // instead of fetching history again.
+    // Back online, every filter but the live-only one resumes from the
+    // session's own resume point instead of fetching history again: the end
+    // of the live window, which is later than the newest event, and the
+    // same for a filter nothing has matched.
     final reqsBefore = relay.reqs.length;
-    // Each filter resumes from the newest event it matched.
-    int newest(String tag) => relay.stored
-        .where((event) => event.tags.any((t) => t[1] == tag))
-        .map((event) => event.createdAt)
-        .reduce(max);
     await tester.pump(const Duration(seconds: 2));
     await tester.pumpAndSettle();
-    expect(_tallyReqs(relay.reqs.skip(reqsBefore)), [
-      _resumedFrom(
-        newest(_tally) - relayReplaySkewSeconds,
-        newest(_bonus) - relayReplaySkewSeconds,
-      ),
-    ]);
+    final resumed = _tallyReqs(relay.reqs.skip(reqsBefore)).single;
+    final liveWindowEnd = resumed.first['since'] as int;
+    expect(
+      liveWindowEnd,
+      greaterThanOrEqualTo(now + 20 * 60 - relayLiveWindowSkewSeconds),
+    );
+    expect(resumed, _resumedFrom(liveWindowEnd));
     expect(find.text('Count: 6'), findsOneWidget);
 
     // A session rebuilt for the same identity drops its REQs. The stream
@@ -336,11 +322,13 @@ void main() {
       tester.element(find.text('Add')),
     ).invalidate(relaySessionProvider);
     await tester.pumpAndSettle();
+    // It has only its own record: shortly before the newest event it saw.
+    final newest = relay.stored
+        .where((event) => event.tags.any((t) => t[1] == _tally))
+        .map((event) => event.createdAt)
+        .reduce(max);
     expect(_tallyReqs(relay.reqs.skip(rebuiltAt)), [
-      _resumedFrom(
-        newest(_tally) - relayReplaySkewSeconds,
-        newest(_bonus) - relayReplaySkewSeconds,
-      ),
+      _resumedFrom(newest - relayReplaySkewSeconds),
     ]);
     expect(find.text('Count: 6'), findsOneWidget);
     expect(find.text('Stored: 3 (1 signal)'), findsOneWidget);
@@ -407,6 +395,93 @@ void main() {
     expect(find.text('Acting as null'), findsOneWidget);
     semantics.dispose();
   });
+
+  testWidgets('a subscription stays within what the relay sends', (
+    tester,
+  ) async {
+    final relay = FakeRelay();
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    // The relay sends one more stored event than the stream remembers, newest
+    // first, and then stops, without the rest or EOSE, as it may when it
+    // falls behind.
+    final count = maxExtensionFilters * 1000 + 1;
+    final history = [
+      for (var i = 0; i <= count; i++)
+        NostrEvent(
+          id: i.toRadixString(16).padLeft(64, '0'),
+          pubkey: relay.pubkey,
+          createdAt: now - count + i,
+          kind: 1,
+          tags: const [
+            ['t', _tally],
+          ],
+          content: '',
+          sig: '0' * 128,
+        ),
+    ];
+    relay
+      ..seed(history)
+      ..stallReplay(_tally$, after: count);
+    await _pumpCounterHost(tester, relay);
+    await tester.tap(find.bySemanticsIdentifier(_counterId));
+    await tester.pumpAndSettle();
+    expect(find.text('Count: $count'), findsOneWidget);
+    expect(find.textContaining('Stored:'), findsNothing);
+
+    // A rebuilt session asks for everything again, and this replay stops
+    // after its first, newest event. The stream has forgotten that one, the
+    // first it saw, so it is no longer a repeat.
+    relay.stallReplay(_tally$, after: 1);
+    ProviderScope.containerOf(
+      tester.element(find.text('Add')),
+    ).invalidate(relaySessionProvider);
+    await tester.pumpAndSettle();
+    expect(find.text('Count: ${count + 1}'), findsOneWidget);
+    // The session stops waiting for an EOSE that never comes.
+    await tester.pump(const Duration(seconds: 1));
+
+    // More filters than the relay accepts fail at once instead of waiting
+    // for an answer that never comes.
+    final host = ProviderScope.containerOf(
+      tester.element(find.text('Add')),
+    ).read(extensionHostProvider);
+    expect(
+      () => host.subscribe([
+        for (var i = 0; i <= maxExtensionFilters; i++)
+          const ExtensionFilter(kinds: [1]),
+      ]),
+      throwsArgumentError,
+    );
+  });
+}
+
+/// The counter extension's destination button, signed in on [relay].
+Future<void> _pumpCounterHost(WidgetTester tester, FakeRelay relay) async {
+  SharedPreferences.setMockInitialValues({});
+  final prefs = await SharedPreferences.getInstance();
+  await tester.pumpWidget(
+    WidgetHelpers.testable(
+      overrides: [
+        ...relay.overrides,
+        savedPrefsProvider.overrideWithValue(prefs),
+        appLifecycleProvider.overrideWith(_Resumed.new),
+        buzzExtensionsProvider.overrideWithValue(const [_CounterExtension()]),
+      ],
+      child: Consumer(
+        builder: (context, ref, _) => Center(
+          child: Row(
+            children: [
+              for (final destination in ref.watch(
+                extensionDestinationsProvider,
+              ))
+                ExtensionDestinationButton(destination: destination),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
 }
 
 bool _tally$(Map<String, dynamic> filter) =>
@@ -418,16 +493,21 @@ Iterable<List<Map<String, dynamic>>> _tallyReqs(Iterable<List<dynamic>> reqs) =>
         .map((req) => req.skip(2).cast<Map<String, dynamic>>().toList())
         .where(_tallies);
 
-/// The REQ filters of a resumed subscription.
-List<Map<String, dynamic>> _resumedFrom(int tally, int bonus) => [
+/// The REQ filters of a subscription resumed from [since].
+List<Map<String, dynamic>> _resumedFrom(int since) => [
   {
     '#t': [_tally],
-    'since': tally,
+    'since': since,
   },
   {
     'kinds': [7],
     '#t': [_bonus],
-    'since': bonus,
+    'since': since,
+  },
+  {
+    'kinds': [5],
+    '#t': [_tally],
+    'since': since,
   },
   {
     'kinds': [9],
@@ -541,6 +621,13 @@ class _CounterPage extends HookWidget {
                 kinds: [7],
                 tags: {
                   't': [_bonus],
+                },
+              ),
+              // Nothing ever matches this one.
+              ExtensionFilter(
+                kinds: [5],
+                tags: {
+                  't': [_tally],
                 },
               ),
               // Live only: a resumed subscription leaves it unnarrowed.

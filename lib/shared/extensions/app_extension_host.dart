@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math';
 
 import 'package:buzz_extension_api/buzz_extension_api.dart';
@@ -66,6 +67,13 @@ class AppExtensionHost implements ExtensionHost {
     List<ExtensionFilter> filters, {
     void Function()? onStoredEventsDelivered,
   }) {
+    if (filters.length > maxExtensionFilters) {
+      throw ArgumentError.value(
+        filters.length,
+        'filters',
+        'At most $maxExtensionFilters filters per subscription',
+      );
+    }
     final subscription = _ExtensionSubscription(
       filters,
       onStoredEventsDelivered: onStoredEventsDelivered,
@@ -178,8 +186,7 @@ class _ExtensionSubscription {
   }) : _session = session,
        _hasIdentity = hasIdentity,
        _identityEpoch = identityEpoch,
-       _onDone = onDone,
-       _newestByFilter = List<int?>.filled(_filters.length, null) {
+       _onDone = onDone {
     _controller = StreamController<Object>(onListen: _open, onCancel: close);
     // The end-of-stored-events marker travels in the stream, so the callback
     // runs only after the listener has every stored event, and never after
@@ -200,12 +207,10 @@ class _ExtensionSubscription {
     );
   }
 
-  /// How many event ids the stream remembers, once stored events are
-  /// delivered, to drop repeats. Repeats then come only from the few seconds
-  /// a resumed subscription asks for again, so this covers a burst, not the
-  /// whole history. Until then every id is kept, because a reconnect asks for
-  /// the full history again.
-  static const seenCapacity = 4096;
+  /// How many recent event ids the stream remembers to drop repeats. It
+  /// covers the largest replay the relay sends (every filter at the relay's
+  /// 1,000-event cap), so a replay asked for again is still deduplicated.
+  static const seenCapacity = maxExtensionFilters * 1000;
 
   final List<ExtensionFilter> _filters;
   final RelaySessionNotifier Function() _session;
@@ -216,8 +221,9 @@ class _ExtensionSubscription {
   late final Stream<ExtensionEvent> stream;
   final _cleanups = <void Function()>[];
 
-  /// Recently delivered ids, oldest first (a set literal keeps order).
-  final _seen = <String>{};
+  /// Recently delivered ids, and the same ids oldest first for eviction.
+  final _seen = HashSet<String>();
+  final _seenOrder = Queue<String>();
   var _closed = false;
 
   /// The host's identity epoch when the stream opened.
@@ -227,10 +233,8 @@ class _ExtensionSubscription {
   /// or reopen asks for the full history again.
   var _storedDelivered = false;
 
-  /// The newest `created_at` delivered that matches each filter. Each
-  /// filter resumes from its own: a quiet filter must not skip what arrived
-  /// late just because another filter is busy.
-  final List<int?> _newestByFilter;
+  /// The newest `created_at` delivered, which a reopen resumes from.
+  int? _newest;
 
   /// The session's live-subscription owner the open REQ belongs to; null
   /// before [_open].
@@ -255,7 +259,10 @@ class _ExtensionSubscription {
     var refused = false;
     try {
       final cleanup = await session.subscribeWithStatus(
-        _ExtensionReqFilter(_reopenFilters(), resumeFrom: _resumeFrom),
+        _ExtensionReqFilter(
+          _reopenFilters(),
+          resumable: () => _storedDelivered,
+        ),
         _deliver,
         onClosed: (message) {
           refused = true;
@@ -285,29 +292,20 @@ class _ExtensionSubscription {
   }
 
   /// The filters for a new REQ: as given until stored events are delivered,
-  /// then each resumed from shortly before the newest event it matched.
-  List<ExtensionFilter> _reopenFilters() => [
-    for (final (index, filter) in _filters.indexed)
-      switch (_resumeFrom(index)) {
-        null => filter,
-        final since => _resumed(filter, since),
-      },
-  ];
-
-  /// Where filter [index] may resume from, or null to ask for all of it:
-  /// before stored events are delivered, or while it has matched nothing.
-  int? _resumeFrom(int index) {
-    final newest = _newestByFilter[index];
-    if (!_storedDelivered || newest == null) return null;
-    return newest - relayReplaySkewSeconds;
+  /// then resumed from shortly before the newest event seen, as the session
+  /// resumes its own subscriptions.
+  List<ExtensionFilter> _reopenFilters() {
+    final newest = _newest;
+    if (!_storedDelivered || newest == null) return _filters;
+    return [
+      for (final filter in _filters)
+        _resumed(filter, newest - relayReplaySkewSeconds),
+    ];
   }
 
   void _settleStored() {
     if (_closed || _storedDelivered) return;
     _storedDelivered = true;
-    while (_seen.length > seenCapacity) {
-      _seen.remove(_seen.first);
-    }
     _controller.add(const _StoredEventsDelivered());
   }
 
@@ -330,23 +328,13 @@ class _ExtensionSubscription {
 
   void _deliver(NostrEvent event) {
     if (_closed) return;
-    if (!_seen.add(event.id)) {
-      // Keep a repeat fresh, so it is not the next to be forgotten.
-      _seen
-        ..remove(event.id)
-        ..add(event.id);
-      return;
+    if (!_seen.add(event.id)) return;
+    _seenOrder.addLast(event.id);
+    if (_seenOrder.length > seenCapacity) {
+      _seen.remove(_seenOrder.removeFirst());
     }
-    if (_storedDelivered && _seen.length > seenCapacity) {
-      _seen.remove(_seen.first);
-    }
-    for (final (index, filter) in _filters.indexed) {
-      final newest = _newestByFilter[index];
-      if ((newest == null || event.createdAt > newest) &&
-          _matches(filter, event)) {
-        _newestByFilter[index] = event.createdAt;
-      }
-    }
+    final newest = _newest;
+    if (newest == null || event.createdAt > newest) _newest = event.createdAt;
     _controller.add(extensionEventFrom(event));
   }
 
@@ -401,30 +389,6 @@ ExtensionFilter _resumed(ExtensionFilter filter, int since) {
   );
 }
 
-/// Whether [event] matches [filter] (NIP-01).
-bool _matches(ExtensionFilter filter, NostrEvent event) {
-  if (filter.ids case final ids? when !ids.contains(event.id)) return false;
-  if (filter.authors case final authors? when !authors.contains(event.pubkey)) {
-    return false;
-  }
-  if (filter.kinds case final kinds? when !kinds.contains(event.kind)) {
-    return false;
-  }
-  if (filter.since case final since? when event.createdAt < since) {
-    return false;
-  }
-  if (filter.until case final until? when event.createdAt > until) {
-    return false;
-  }
-  for (final MapEntry(:key, :value) in (filter.tags ?? const {}).entries) {
-    final tagged = event.tags.any(
-      (tag) => tag.length > 1 && tag[0] == key && value.contains(tag[1]),
-    );
-    if (!tagged) return false;
-  }
-  return true;
-}
-
 ExtensionEvent extensionEventFrom(NostrEvent event) => ExtensionEvent(
   id: event.id,
   pubkey: event.pubkey,
@@ -439,26 +403,24 @@ ExtensionEvent extensionEventFrom(NostrEvent event) => ExtensionEvent(
 /// relay matches each event once, against all of them, and applies each
 /// filter's own limit.
 class _ExtensionReqFilter extends NostrFilter {
-  const _ExtensionReqFilter(this.filters, {required this.resumeFrom})
+  const _ExtensionReqFilter(this.filters, {required this.resumable})
     : super(kinds: const [], limit: 0);
 
   final List<ExtensionFilter> filters;
 
-  /// Where the filter at an index may resume from, or null to ask for all
-  /// of it. Until the first EOSE that is every filter, or a reconnect would
-  /// skip older stored events.
-  final int? Function(int index) resumeFrom;
+  /// Whether a reconnect may narrow the REQ. Until the first EOSE it must
+  /// ask for everything again, or it would skip older stored events.
+  final bool Function() resumable;
 
-  /// The session's [since] comes from the newest event across all filters,
-  /// so each filter resumes from the earlier of that and its own point.
+  /// After the first EOSE every filter takes the session's resume point,
+  /// which already weighs the newest event against how long the stream was
+  /// live, except live-only filters (see [_resumed]).
   @override
-  NostrFilter copyWithSince(int since) => _ExtensionReqFilter([
-    for (final (index, filter) in filters.indexed)
-      switch (resumeFrom(index)) {
-        null => filter,
-        final own => _resumed(filter, min(since, own)),
-      },
-  ], resumeFrom: resumeFrom);
+  NostrFilter copyWithSince(int since) => resumable()
+      ? _ExtensionReqFilter([
+          for (final filter in filters) _resumed(filter, since),
+        ], resumable: resumable)
+      : this;
 
   @override
   List<Map<String, dynamic>> toReqFilters() => [
