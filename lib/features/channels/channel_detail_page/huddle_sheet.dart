@@ -330,7 +330,8 @@ IosNavigationAction _huddleNavigationAction(
               );
               return;
             }
-            if (activeStart != null) {
+            // The invite was read at build; it may have expired since.
+            if (activeStart != null && _activeHuddleStart(events) != null) {
               await _openMobileHuddle(
                 context: context,
                 ref: ref,
@@ -386,7 +387,7 @@ IosNavigationAction _huddleNavigationAction(
 class _HuddleJoinSurface extends HookConsumerWidget {
   const _HuddleJoinSurface({
     required this.message,
-    required this.allMessages,
+    required this.huddleEndedAt,
     required this.parentChannelId,
     required this.isMember,
     required this.isArchived,
@@ -394,7 +395,7 @@ class _HuddleJoinSurface extends HookConsumerWidget {
   });
 
   final TimelineMessage message;
-  final List<TimelineMessage> allMessages;
+  final int? huddleEndedAt;
   final String parentChannelId;
   final bool isMember;
   final bool isArchived;
@@ -412,11 +413,7 @@ class _HuddleJoinSurface extends HookConsumerWidget {
         isThisSession &&
         session.phase == HuddleSessionPhase.failed &&
         _isUnavailableHuddleError(session.error);
-    final ended = _huddleEnded(
-      start: message,
-      allMessages: allMessages,
-      ephemeralChannelId: ephemeralChannelId,
-    );
+    final ended = huddleEndedAt != null;
     final now = useState(DateTime.now());
     final stale =
         now.value.difference(
@@ -510,7 +507,7 @@ class _HuddleJoinSurface extends HookConsumerWidget {
                     ),
                     _HuddleCardSummary(
                       message: message,
-                      allMessages: allMessages,
+                      huddleEndedAt: huddleEndedAt,
                       parentChannelId: parentChannelId,
                       now: now.value,
                       finished: historyState || unavailable,
@@ -566,17 +563,6 @@ class _HuddleJoinSurface extends HookConsumerWidget {
     );
   }
 }
-
-bool _huddleEnded({
-  required TimelineMessage start,
-  required List<TimelineMessage> allMessages,
-  required String ephemeralChannelId,
-}) => allMessages.any((candidate) {
-  final event = candidate.systemEvent;
-  return candidate.createdAt >= start.createdAt &&
-      event?.type == SystemEventType.huddleEnded &&
-      event?.ephemeralChannelId == ephemeralChannelId;
-});
 
 Future<void> _startMobileHuddleFromChannel({
   required BuildContext context,
@@ -1011,7 +997,7 @@ _HuddleInvite? _activeHuddleStart(List<NostrEvent> events) {
   final starts =
       events.where((event) => event.kind == EventKind.huddleStarted).toList()
         ..sort((left, right) => right.createdAt.compareTo(left.createdAt));
-  final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  final now = clock.now().millisecondsSinceEpoch ~/ 1000;
   for (final event in starts) {
     if (now - event.createdAt > _huddleLifetime.inSeconds) continue;
     final parsed = SystemEvent.fromHuddleEvent(event);
@@ -1027,6 +1013,38 @@ _HuddleInvite? _activeHuddleStart(List<NostrEvent> events) {
     );
   }
   return null;
+}
+
+/// Rebuilds when the active Huddle in [events] expires, since
+/// [_activeHuddleStart] reads the clock at build. Checks again on resume,
+/// because timers stop while the device sleeps.
+void _useHuddleExpiry(List<NostrEvent> events) {
+  final startId = _activeHuddleStart(events)?.startedEventId;
+  final startedAt = startId == null
+      ? null
+      : events.firstWhere((event) => event.id == startId).createdAt;
+  final ticks = useState(0);
+  useEffect(() {
+    if (startedAt == null) return null;
+    // The first whole second [_activeHuddleStart] treats as expired.
+    final expiresAt = DateTime.fromMillisecondsSinceEpoch(
+      (startedAt + _huddleLifetime.inSeconds + 1) * 1000,
+    );
+    void expire() => ticks.value++;
+    var timer = Timer(expiresAt.difference(clock.now()), expire);
+    final lifecycle = AppLifecycleListener(
+      onResume: () {
+        final now = clock.now();
+        if (!now.isBefore(expiresAt)) return expire();
+        timer.cancel();
+        timer = Timer(expiresAt.difference(now), expire);
+      },
+    );
+    return () {
+      timer.cancel();
+      lifecycle.dispose();
+    };
+  }, [startedAt, ticks.value]);
 }
 
 String _huddleActionError(Object error) {

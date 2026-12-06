@@ -35,6 +35,11 @@ class ReadStateCrypto {
   final Map<String, String> _plaintextByCiphertext = {};
   int _retainedLength = 0;
 
+  /// Parsed blob by ciphertext, kept only while the ciphertext's plaintext is
+  /// retained above, so it shares that entry's lifetime and eviction.
+  /// [ReadStateBlob] is immutable.
+  final Map<String, (int, ReadStateBlob?)> _blobByCiphertext = {};
+
   /// Upper bound on the code units the memo retains (keys and plaintexts).
   /// A slot's blob costs up to about 95,000, so this holds about 80 slots;
   /// a bound below the live slots' total would evict each entry before its
@@ -99,6 +104,23 @@ class ReadStateCrypto {
     return plaintext;
   }
 
+  ReadStateBlob? memoBlob(
+    String ciphertext,
+    int version,
+    ReadStateBlob? Function() parse,
+  ) {
+    final known = _blobByCiphertext[ciphertext];
+    if (known != null && known.$1 == version) return known.$2;
+    final blob = parse();
+    if (_plaintextByCiphertext.containsKey(ciphertext)) {
+      _blobByCiphertext[ciphertext] = (version, blob);
+    }
+    return blob;
+  }
+
+  @visibleForTesting
+  int get retainedBlobs => _blobByCiphertext.length;
+
   void _remember(String ciphertext, String plaintext) {
     final cost = ciphertext.length + plaintext.length;
     if (cost > _maxRetainedLength) return;
@@ -111,6 +133,7 @@ class ReadStateCrypto {
     while (_retainedLength > _maxRetainedLength) {
       final oldest = _plaintextByCiphertext.keys.first;
       final dropped = _plaintextByCiphertext.remove(oldest)!;
+      _blobByCiphertext.remove(oldest);
       _retainedLength -= oldest.length + dropped.length;
     }
   }
@@ -534,6 +557,7 @@ class ReadStateManager {
         event,
         pubkey: pubkey,
         decrypt: _crypto.decrypt,
+        blobMemo: _crypto.memoBlob,
       );
       if (decoded == null) continue;
       if (_isPlausibleCreatedAt(event.createdAt)) {
@@ -814,6 +838,7 @@ class ReadStateManager {
                     event,
                     pubkey: pubkey,
                     decrypt: _crypto.decrypt,
+                    blobMemo: _crypto.memoBlob,
                   ) ==
                   null,
         )) {
@@ -836,6 +861,7 @@ class ReadStateManager {
                     event,
                     pubkey: pubkey,
                     decrypt: _crypto.decrypt,
+                    blobMemo: _crypto.memoBlob,
                   ) ==
                   null,
         )) {
