@@ -96,12 +96,21 @@ class _Channels extends ChannelsNotifier {
   bool hasCompleteUnreadWindow(String id) => completeWindow;
   _Channels({
     this.extraChannel = false,
+    this.olderMobileAuthors = const [],
+    this.unreadSnapshot = false,
+    this.forum = false,
     this.includeDm = false,
     this.groupDm = false,
     this.completeWindow = true,
   });
   final bool includeDm, groupDm, completeWindow;
   final bool extraChannel;
+  final List<String> olderMobileAuthors;
+
+  /// Serve unread events as a snapshot whose revisions never change, as the
+  /// real notifier does between messages, so Home reuses its windows.
+  final bool unreadSnapshot;
+  final bool forum;
   ObservedUnreadEvent? incoming;
   void deliver(ObservedUnreadEvent event) {
     incoming = event;
@@ -121,7 +130,11 @@ class _Channels extends ChannelsNotifier {
       Channel(
         id: name,
         name: name,
-        channelType: name == 'DM' ? 'dm' : 'stream',
+        channelType: name == 'DM'
+            ? 'dm'
+            : forum && name == 'mobile'
+            ? 'forum'
+            : 'stream',
         participantPubkeys: name == 'DM'
             ? [root, author, if (groupDm) 'other']
             : [],
@@ -159,11 +172,39 @@ class _Channels extends ChannelsNotifier {
     );
   }
 
+  /// Emits the same channels again, recomputing what watches them.
+  void reemit() => state = AsyncData([...state.requireValue]);
+
   @override
   Map<String, Map<String, ObservedUnreadEvent>>
-  get observedUnreadEventsByChannel => {
+  get observedUnreadEventsByChannel => unreadSnapshot
+      ? ObservedUnreadSnapshot(_observedUnread, (_) => 1)
+      : _observedUnread;
+
+  Map<String, Map<String, ObservedUnreadEvent>> get _observedUnread => {
     for (final name in names)
       name: {
+        if (name == 'mobile')
+          for (final (i, sender) in olderMobileAuthors.indexed)
+            'old-$i': ObservedUnreadEvent(
+              id: 'old-$i',
+              createdAt: 30 + i,
+              rootId: null,
+              highPriority: false,
+              countsTowardBadge: false,
+              channelCatchUp: true,
+              recapEvent: NostrEvent(
+                id: 'old-$i',
+                createdAt: 30 + i,
+                pubkey: sender,
+                kind: 9,
+                tags: const [
+                  ['h', 'mobile'],
+                ],
+                content: 'Earlier post $i',
+                sig: '',
+              ),
+            ),
         if (name == 'mobile')
           for (final id in ['mention', 'reply']) id: _addressed(id),
         if (name == 'Walkthrough prep' && incoming != null)
@@ -236,7 +277,13 @@ class _LoadedTimeline extends ChannelMessagesNotifier {
   _LoadedTimeline(super.channelId, this.events);
   final List<NostrEvent> events;
   @override
-  AsyncValue<List<NostrEvent>> build() => AsyncData(events);
+  AsyncValue<List<NostrEvent>> build() {
+    ref.watch(relaySessionProvider.select((session) => session.status));
+    ref.onResume(() => resumes++);
+    return AsyncData(events);
+  }
+
+  int resumes = 0;
 
   /// Delivers history late, as a relay does after the chat opens.
   void deliver(List<NostrEvent> events) => state = AsyncData(events);

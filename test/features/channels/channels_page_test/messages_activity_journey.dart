@@ -4,6 +4,7 @@ void _messagesActivityJourney(
   Widget Function({
     required List<Override> overrides,
     bool messages,
+    VoidCallback? onSearch,
     ConversationPaneController? pane,
     ConversationStepperSlot? conversationStepper,
     Widget? soloSliver,
@@ -21,6 +22,7 @@ void _messagesActivityJourney(
     tester.view.physicalSize = const Size(800, 900);
     addTearDown(tester.view.reset);
     final stepper = ConversationStepperSlot();
+    final pins = _ActivityPins();
     final mutes = _FakeChannelMutesNotifier();
     final general = testChannels.first;
     final threadOnly = Channel(
@@ -112,15 +114,25 @@ void _messagesActivityJourney(
         ['broadcast', '1'],
       ],
     );
+    final secondThread = event(
+      id: 'second-reply',
+      channel: threadOnly,
+      secondsAgo: 15,
+      tags: const [
+        ['e', threadIdOldDashRoot, '', 'reply'],
+      ],
+    );
     await prefs().setString('messages-display.v1:test', '{"mode":"all"}');
     await tester.pumpWidget(
       buildTestable(
         messages: true,
+        onSearch: () {},
         pane: pane,
         soloSliver: const MePage(sliver: true),
         conversationStepper: stepper,
         overrides: [
           mobileSectionOrderKeyProvider.overrideWithValue('test'),
+          channelPinsProvider.overrideWith(() => pins),
           channelMutesProvider.overrideWith(() => mutes),
           channelsProvider.overrideWith(
             () => _FakeNotifier(
@@ -137,7 +149,7 @@ void _messagesActivityJourney(
               HomeFeedResponse(
                 mentions: [olderMention, latestMention],
                 needsAction: const [],
-                activity: [generalReply, otherReply],
+                activity: [generalReply, otherReply, secondThread],
                 agentActivity: const [],
               ),
             ),
@@ -159,6 +171,13 @@ void _messagesActivityJourney(
     expect(
       tester.widget<Text>(find.text(threadOnly.name)).style?.fontWeight,
       FontWeight.w600,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(ValueKey(threadOnly.id)),
+        matching: find.text('2'),
+      ),
+      findsOneWidget,
     );
     final title = tester.widget<Text>(find.text('general'));
     expect(title.style?.fontWeight, FontWeight.w400);
@@ -189,7 +208,7 @@ void _messagesActivityJourney(
       isTrue,
     );
 
-    void expectDestination(Channel channel, String eventId, String? parent) {
+    void expectDestination(Channel channel, String? eventId, String? parent) {
       expect(pane.selectedId, channel.id);
       final detail =
           pane.detailBuilder!(tester.element(find.byType(ChannelsPage)))
@@ -198,11 +217,77 @@ void _messagesActivityJourney(
       expect(detail.initialThreadRootId, parent);
     }
 
+    pins.show({general.id, threadOnly.id, solo.id});
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Open pinned general'), findsOneWidget);
+    expect(find.text(solo.name), findsNWidgets(2));
+    final search = find
+        .ancestor(of: find.text('Search...'), matching: find.byType(InkWell))
+        .first;
+    final pin = find.byTooltip('general');
+    final artwork = find
+        .descendant(
+          of: pin,
+          matching: find.byWidgetPredicate(
+            (w) => w is SizedBox && w.width == 64 && w.height == 64,
+          ),
+        )
+        .first;
+    final above =
+        tester.getTopLeft(artwork).dy - tester.getBottomLeft(search).dy;
+    final below =
+        tester.getTopLeft(find.text('Mentions')).dy -
+        tester
+            .getBottomLeft(
+              find.descendant(of: pin, matching: find.text('general')),
+            )
+            .dy;
+    expect(below, closeTo(above, 1));
+    await tester.tap(find.byTooltip('general'));
+    await tester.pumpAndSettle();
+    expectDestination(general, null, null);
+    await tester.tap(find.text('general').last);
+    await tester.pumpAndSettle();
+    expectDestination(general, latestMention.id, threadIdParent);
+    expect(find.text(threadOnly.name), findsNWidgets(2));
+    final existingPage = pane.selectionKey;
+    await tester.tap(pin);
+    await tester.pumpAndSettle();
+    expect(pane.selectionKey, existingPage);
+    expect(find.text('No stream channels yet'), findsNothing);
+    final allPinnedTeam = find.bySemanticsLabel('See all Team');
+    await tester.ensureVisible(allPinnedTeam);
+    await tester.tap(allPinnedTeam);
+    await tester.pumpAndSettle();
+    expect(find.text(general.name), findsOneWidget);
+    expect(find.text(threadOnly.name), findsOneWidget);
+    Navigator.of(tester.element(find.text(general.name))).pop();
+    await tester.pumpAndSettle();
+    pins.show({});
+    pane.clear();
+    await tester.pumpAndSettle();
     expect(stepper.step!(forward: true, unreadOnly: true), isTrue);
     expectDestination(general, latestMention.id, threadIdParent);
     await tester.pump();
     expect(stepper.step!(forward: true, unreadOnly: true), isTrue);
+    await tester.pumpAndSettle();
+    expect(pane.selectedId, threadOnly.id);
+    final wrapper =
+        pane.detailBuilder!(tester.element(find.byType(ChannelsPage)))
+            as CoveredRouteKeyboardInsets;
+    final threads = wrapper.child as ChannelThreadsPage;
+    expect(threads.channelId, threadOnly.id);
+    read.markContextRead(msgContextKey(secondThread.id), now);
+    threads.onGoToChannel!();
+    await tester.pumpAndSettle();
+    expectDestination(threadOnly, null, null);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text(threadOnly.name));
+    await tester.pumpAndSettle();
     expectDestination(threadOnly, otherReply.id, null);
+    read.markContextRead(msgContextKey(otherReply.id), now);
+    await tester.pumpAndSettle();
 
     mutes.setMute(muted: true, relayMuted: true);
     await tester.pumpAndSettle();
@@ -215,8 +300,17 @@ void _messagesActivityJourney(
     read.markContextRead(msgContextKey(olderMention.id), now);
     await tester.pumpAndSettle();
     expect(find.text('Mentions'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byKey(ValueKey(general.id)),
+        matching: find.text('1'),
+      ),
+      findsNothing,
+    );
     await tester.tap(find.text('general'));
+    await tester.pumpAndSettle();
     expectDestination(general, generalReply.id, threadIdParent);
+    await tester.pumpAndSettle();
 
     await tester.longPress(find.text('general'));
     await tester.pumpAndSettle();
@@ -246,6 +340,15 @@ void _messagesActivityJourney(
       tester.widget<Text>(find.text(solo.name)).style?.fontWeight,
       FontWeight.w400,
     );
+    pins.show({solo.id});
+    pane.clear();
+    await tester.pumpAndSettle();
+    expect(stepper.step!(forward: true, unreadOnly: false), isTrue);
+    expectDestination(solo, null, null);
+    expect(stepper.step!(forward: true, unreadOnly: false), isTrue);
+    expect(pane.selectedId, isNot(solo.id));
+    expect(stepper.step!(forward: false, unreadOnly: false), isTrue);
+    expectDestination(solo, null, null);
   });
 }
 
@@ -256,4 +359,16 @@ class _MessagesActivityTestFeed extends ActivityNotifier {
 
   @override
   Future<HomeFeedResponse> build() async => feed;
+}
+
+class _ActivityPins extends _LandingStars {
+  void show(Set<String> ids) => state = ChannelStarsState(
+    isReady: true,
+    store: ChannelStarStore(
+      channels: {
+        for (final id in ids)
+          id: const ChannelStarEntry(starred: true, updatedAt: 1),
+      },
+    ),
+  );
 }

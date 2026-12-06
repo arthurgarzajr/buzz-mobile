@@ -206,8 +206,9 @@ class FrostedAppBar extends StatelessWidget {
   /// Optional second line and action for a native channel title.
   final String? nativeSubtitle;
 
-  /// Existing retention disclosure displayed by the native conversation title.
-  final String? nativeEphemeralLabel;
+  /// Retention disclosure displayed by the native conversation title. It is a
+  /// listenable so a countdown can tick in the header alone.
+  final ValueListenable<String?>? nativeEphemeralLabel;
 
   /// Reactive counterpart avatar and presence badge for a native DM title.
   final IosNavigationAction? nativeTitleAvatar;
@@ -304,10 +305,12 @@ class FrostedAppBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final suppression = nativeViewSuppressed;
-    if (defaultTargetPlatform == TargetPlatform.iOS && suppression != null) {
-      return ValueListenableBuilder<bool>(
-        valueListenable: suppression,
-        builder: (context, suppressed, _) => _build(context, suppressed),
+    final ephemeralLabel = nativeEphemeralLabel;
+    if (defaultTargetPlatform == TargetPlatform.iOS &&
+        (suppression != null || ephemeralLabel != null)) {
+      return ListenableBuilder(
+        listenable: Listenable.merge([suppression, ephemeralLabel]),
+        builder: (context, _) => _build(context, suppression?.value ?? false),
       );
     }
     return _build(context, false);
@@ -393,6 +396,10 @@ class FrostedAppBar extends StatelessWidget {
             strip: strip,
             windowSize: view.physicalSize / view.devicePixelRatio,
           );
+      final insetNativeBar =
+          nativeLargeTitleWithActions &&
+          portraitTitleRow == null &&
+          !(strip != null && isCompactDuoWindow(context));
       final centerExpandedTitle =
           splitMessages ||
           (centerLargeTitleBelowActions && strip == null) ||
@@ -470,7 +477,7 @@ class FrostedAppBar extends StatelessWidget {
         onReadyChanged: onNativeReadyChanged,
         title: nativeTitle ?? (title is Text ? (title as Text).data ?? '' : ''),
         subtitle: nativeSubtitle,
-        ephemeralLabel: nativeEphemeralLabel,
+        ephemeralLabel: nativeEphemeralLabel?.value,
         titleAvatar: nativeTitleAvatar,
         titleAvatars: nativeTitleAvatars,
         titleMaxWidth: nativeTitleMaxWidth,
@@ -536,12 +543,8 @@ class FrostedAppBar extends StatelessWidget {
                                 : Grid.xxs) *
                             (extra / largeTitleHeight)
                       : 0,
-                  left: nativeLargeTitleWithActions && portraitTitleRow == null
-                      ? railInsets.left
-                      : 0,
-                  right: nativeLargeTitleWithActions && portraitTitleRow == null
-                      ? railInsets.right
-                      : 0,
+                  left: insetNativeBar ? railInsets.left : 0,
+                  right: insetNativeBar ? railInsets.right : 0,
                   height: barHeight,
                   child: nativeBar,
                 ),

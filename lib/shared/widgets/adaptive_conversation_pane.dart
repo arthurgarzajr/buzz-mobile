@@ -71,8 +71,7 @@ const duoMessagesListWidth = 375.0;
 /// Fades the whole window to the chat surface while the native route moves
 /// the centered conversation. Back gestures drive the same animation in reverse.
 ///
-/// The conversation gets its own navigator inside the column, so the threads,
-/// sheets and pages it opens stay centered too.
+/// Nested conversation pages share a full-width navigator and the same body insets.
 class CenteredConversationRoute extends MaterialPageRoute<void> {
   CenteredConversationRoute({required super.builder});
 
@@ -115,6 +114,7 @@ class CenteredConversationRoute extends MaterialPageRoute<void> {
     // covers the whole conversation.
     final current = ModalRoute.isCurrentOf(context) ?? true;
     return CenteredConversationColumn(
+      fullWidthNavigation: true,
       // A sheet that keeps the chat's controls leaves them in the rail.
       active: current || BottomUpPageRoute.hasRetainedControls(_first),
       child: _ConversationPaneActive(
@@ -196,8 +196,12 @@ class CenteredConversationColumn extends StatelessWidget {
   const CenteredConversationColumn({
     super.key,
     this.active = true,
+    this.fullWidthNavigation = false,
     required this.child,
   });
+
+  /// Lets conversation scaffolds draw their header across the open Duo.
+  final bool fullWidthNavigation;
 
   /// Whether the column's rail controls are live.
   final bool active;
@@ -230,7 +234,7 @@ class CenteredConversationColumn extends StatelessWidget {
     }
     return Center(
       child: SizedBox(
-        width: width ?? double.infinity,
+        width: fullWidthNavigation ? double.infinity : width ?? double.infinity,
         height: double.infinity,
         child: MediaQuery(
           data: width == null
@@ -246,6 +250,8 @@ class CenteredConversationColumn extends StatelessWidget {
             leadingSlots: width == null ? parent?.leadingSlots ?? 0 : 0,
             contentInsets: width == null
                 ? duoContentInsetsOf(context)
+                : fullWidthNavigation
+                ? EdgeInsets.symmetric(horizontal: (size.width - width) / 2)
                 : EdgeInsets.zero,
             child: child,
           ),
@@ -299,6 +305,9 @@ class ConversationPaneController extends ChangeNotifier {
   /// Reveals the pane for explicit navigation, including an already selected chat.
   VoidCallback? onOpen;
   String? selectedId;
+
+  /// Keeps the last conversation identifiable when a compact detail closes.
+  String? lastOpenedId;
   WidgetBuilder? detailBuilder;
   bool animateSelection = true;
   int _request = 0;
@@ -317,6 +326,7 @@ class ConversationPaneController extends ChangeNotifier {
     if (id == selectedId && !reopen) return;
     if (reopen) _request++;
     selectedId = id;
+    lastOpenedId = id;
     detailBuilder = builder;
     animateSelection = animate;
     notifyListeners();
@@ -931,6 +941,44 @@ class _ConversationDetailRoute extends MaterialPageRoute<void> {
     secondaryAnimation,
     child,
   );
+}
+
+final _pinPopGuards = Expando<Set<bool Function()>>();
+
+/// Keeps pin navigation from discarding transient composer state on this route.
+void usePinPopGuard(BuildContext context, bool Function() shouldKeepRoute) {
+  final route = ModalRoute.of(context);
+  final current = useRef(shouldKeepRoute)..value = shouldKeepRoute;
+  useEffect(() {
+    if (route == null) return null;
+    final guards = _pinPopGuards[route] ??= {};
+    bool guard() => current.value();
+    guards.add(guard);
+    return () => guards.remove(guard);
+  }, [route]);
+}
+
+/// A pin returns to the existing chat page, preserving its composer and history.
+void openPinnedConversation(
+  BuildContext context,
+  String id,
+  WidgetBuilder builder,
+) {
+  if (ConversationPaneScope.maybeOf(context)?.selectedId == id) {
+    final owner = ModalRoute.of(context);
+    if (owner != null) {
+      _paneNavigators[owner]?.currentState?.popUntil(
+        (route) =>
+            route.settings is Page ||
+            route.isFirst ||
+            route is! PageRoute ||
+            (_pinPopGuards[route]?.any((guard) => guard()) ?? false) ||
+            route.popDisposition == RoutePopDisposition.doNotPop,
+      );
+    }
+    return;
+  }
+  openConversationPane(context, id, builder);
 }
 
 /// Opens a result in its workspace's detail pane, or an ordinary pushed route.

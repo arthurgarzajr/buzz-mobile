@@ -72,7 +72,9 @@ extension _UnreadCatchUp on ChannelsNotifier {
         window.muted != _mutedChannelIds().contains(id)) {
       return false;
     }
-    final readAt = _lifecycleRef.read(readStateProvider).effectiveTimestamp(id);
+    final readAt = _lifecycleRef
+        .read(readStateProvider)
+        .effectiveTimestamp(id, now: currentUnixSeconds());
     return window.baseline <= (readAt ?? -1) + 1;
   }
 
@@ -124,11 +126,16 @@ extension _UnreadCatchUp on ChannelsNotifier {
       final mutedChannelIds = _mutedChannelIds();
       final mutedSkipsAtStart = Map.of(_mutedSkips);
       final readState = _lifecycleRef.read(readStateProvider);
+      final requestedAt = currentUnixSeconds();
+      // Floored at the cutoff for now, not the published floor, so the
+      // catch-up never asks for posts past the retention horizon.
       final readAtByChannel = {
         for (final channel in activeChannels)
-          channel.id: readState.effectiveTimestamp(channel.id),
+          channel.id: readState.effectiveTimestamp(
+            channel.id,
+            now: requestedAt,
+          ),
       };
-      final requestedAt = currentUnixSeconds();
       final cursorsAtStart = {
         for (final channel in activeChannels)
           channel.id: _unreadCaughtUpByChannel[channel.id],
@@ -265,6 +272,10 @@ extension _UnreadCatchUp on ChannelsNotifier {
       }
       if (threadInterestChanged) _writeThreadInterestStores(myPk);
 
+      // This history pass is synchronous. All events share the same follow
+      // choices; resolving the providers per event blocks frames on large reads.
+      final follows = _lifecycleRef.read(threadFollowsProvider);
+      final followNotifier = _lifecycleRef.read(threadFollowsProvider.notifier);
       final recordedAtByChannel = <String, int>{};
       final windowSizeByChannel = <String, int>{};
       final oldestQuietByChannel = <String, NostrEvent>{};
@@ -290,16 +301,18 @@ extension _UnreadCatchUp on ChannelsNotifier {
           continue;
         }
         activityCandidates.add(event);
-        _noteThreadChannel(event, channelId);
+        if (event.threadReference.rootId case final rootId?) {
+          followNotifier.noteThreadChannel(rootId, channelId);
+        }
         if (event.pubkey.toLowerCase() == myPk.toLowerCase()) continue;
         if (readAt != null && event.createdAt <= readAt) continue;
         if (!shouldNotifyForEvent(
           event,
           myPk,
           participatedRootIds: _participatedRootIds,
-          followedRootIds: _followedRootIds(),
+          followedRootIds: follows.followedRootIds,
           authoredRootIds: _authoredRootIds,
-          mutedRootIds: _unfollowedRootIds(channel),
+          mutedRootIds: channel.isDm ? const {} : follows.unfollowedRootIds,
           mutedChannelIds: mutedChannelIds,
           channelId: channel.id,
         )) {
@@ -469,7 +482,10 @@ extension _UnreadCatchUp on ChannelsNotifier {
           session,
           const [],
           channelById,
-          {for (final id in channelById.keys) id: reads.effectiveTimestamp(id)},
+          {
+            for (final id in channelById.keys)
+              id: reads.effectiveTimestamp(id, now: currentUnixSeconds()),
+          },
           myPk,
           fence,
           subscriptionGeneration,
@@ -576,7 +592,10 @@ extension _UnreadCatchUp on ChannelsNotifier {
             event.createdAt <=
                 (_lifecycleRef
                         .read(readStateProvider)
-                        .effectiveTimestamp(channel.id) ??
+                        .effectiveTimestamp(
+                          channel.id,
+                          now: currentUnixSeconds(),
+                        ) ??
                     0) ||
             _unscopedUnreadDeletedIds.contains(event.id) ||
             _unreadDeletedIdsByChannel[channel.id]?.contains(event.id) ==
