@@ -121,13 +121,33 @@ class MessagePreview extends HookConsumerWidget {
                   ),
                 },
               ),
-              PreviewLink(:final label) => TextSpan(
-                text: label,
+              PreviewLink(:final label, :final message) => TextSpan(
+                text: message == null
+                    ? label
+                    : ref.watch(
+                        linkedMessageLabelProvider((
+                          link: message,
+                          knownName: _channelNameForId(
+                            channelNames,
+                            message.channelId,
+                          ),
+                          cacheOnly: true,
+                        )),
+                      ),
                 style: TextStyle(
                   color: context.colors.tertiary,
                   decoration: TextDecoration.underline,
                 ),
                 recognizer: recognizers[piece],
+              ),
+              PreviewMessageLink(:final link) => TextSpan(
+                text: ref.watch(
+                  linkedMessageLabelProvider((
+                    link: link,
+                    knownName: _channelNameForId(channelNames, link.channelId),
+                    cacheOnly: true,
+                  )),
+                ),
               ),
               PreviewMention(
                 :final pubkey,

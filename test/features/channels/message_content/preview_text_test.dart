@@ -1,5 +1,6 @@
 import 'package:buzz/features/channels/message_content/preview_text.dart';
 import 'package:buzz/features/channels/message_media.dart';
+import 'package:buzz/shared/deeplink/deep_link.dart';
 import 'package:buzz/shared/utils/string_utils.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -314,17 +315,27 @@ void main() {
       );
     });
 
-    test('message and repo links that show their URL get a short label', () {
-      final message = 'buzz://message?channel=$_channelId&id=${'ab' * 32}';
-      const repo = 'buzz://repo?owner=$_alice&d=buzz';
-      expect(
-        _pieces(
-          '[$message]($message) [$repo]($repo) [named]($message)',
-          channelNames: {'general': _channelId},
-        ),
-        [const PreviewText('general · abababab buzz named')],
-      );
-    });
+    test(
+      'canonical message links retain their destination for the preview label',
+      () {
+        final message = 'buzz://message?channel=$_channelId&id=${'ab' * 32}';
+        const repo = 'buzz://repo?owner=$_alice&d=buzz';
+        expect(
+          _pieces(
+            '[**$message**]($message) [$repo]($repo) [named]($message)',
+            channelNames: {'general': _channelId},
+          ),
+          [
+            isA<PreviewMessageLink>().having(
+              (p) => p.link.messageId,
+              'message ID',
+              'ab' * 32,
+            ),
+            const PreviewText(' buzz named'),
+          ],
+        );
+      },
+    );
 
     test('links stay links when asked, with their emphasis', () {
       final message = 'buzz://message?channel=$_channelId&id=${'ab' * 32}';
@@ -342,7 +353,11 @@ void main() {
           const PreviewText(' '),
           const PreviewLink('https://x.y/a_b_c', 'https://x.y/a_b_c'),
           const PreviewText(' '),
-          PreviewLink('0b5e2c3a · abababab', message),
+          PreviewLink(
+            message,
+            message,
+            MessageDeepLink(channelId: _channelId, messageId: 'ab' * 32),
+          ),
           const PreviewText(' '),
           const PreviewLink('Team', 'buzz://channel/$_channelId'),
           const PreviewText(' '),

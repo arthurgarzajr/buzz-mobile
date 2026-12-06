@@ -92,15 +92,27 @@ final class PreviewChannel extends PreviewPiece {
 final class PreviewLink extends PreviewPiece {
   final String label;
   final String url;
-  const PreviewLink(this.label, this.url);
+
+  /// A message permalink whose label the preview widget resolves instead.
+  final MessageDeepLink? message;
+  const PreviewLink(this.label, this.url, [this.message]);
 
   @override
   bool operator ==(Object other) =>
-      other is PreviewLink && other.label == label && other.url == url;
+      other is PreviewLink &&
+      other.label == label &&
+      other.url == url &&
+      other.message == message;
   @override
-  int get hashCode => Object.hash(label, url);
+  int get hashCode => Object.hash(label, url, message);
   @override
   String toString() => 'PreviewLink($label, $url)';
+}
+
+/// A message permalink whose display name is resolved by the preview widget.
+final class PreviewMessageLink extends PreviewPiece {
+  const PreviewMessageLink(this.link);
+  final MessageDeepLink link;
 }
 
 final class PreviewMedia extends PreviewPiece {
@@ -306,7 +318,7 @@ String _blockPrefix(String line) {
   return result.trim();
 }
 
-final _link = RegExp(r'(!?)\[([^\]]*)\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)');
+final _link = RegExp(r'(!?)\[([^\[\]]*)\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)');
 
 // Emphasis is unwrapped only when its delimiters hug the text, and `_` only
 // at word boundaries, so snake_case names and emoji shortcodes survive.
@@ -470,6 +482,16 @@ class _PreviewBuilder {
         continue;
       }
       final shown = label.isEmpty ? url : decodeMarkdownLabelSyntax(label);
+      if (deepLink is MessageDeepLink &&
+          (shown == url ||
+              _unwrapEmphasis(shieldMarkdownEscapes(shown)) == url)) {
+        add(
+          links
+              ? PreviewLink(url, url, deepLink)
+              : PreviewMessageLink(deepLink),
+        );
+        continue;
+      }
       // As in the thread view, a link showing its own URL shows a short label.
       final short = shown == url ? buzzLinkLabel(deepLink, _channelName) : null;
       if (links) {
