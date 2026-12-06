@@ -1,5 +1,13 @@
 part of '../channels_page.dart';
 
+// Top level, so a cached tile's tap holds only the handler ref and its
+// channel, not the build that created it.
+VoidCallback _tapVia(
+  ObjectRef<void Function(Channel)?> handler,
+  Channel channel,
+) =>
+    () => handler.value?.call(channel);
+
 class _ChannelsBody extends StatelessWidget {
   final GlobalKey? optionsKey;
   final Widget? soloSliver;
@@ -16,6 +24,7 @@ class _ChannelsBody extends StatelessWidget {
   final ScrollController scrollController;
   final Future<void> Function() onRefresh;
   final Future<void> Function(Channel channel) onSelectChannel;
+  final ChannelThreadsPageBuilder threadsPageBuilder;
   final ConversationStepperSlot? stepper;
 
   const _ChannelsBody({
@@ -34,6 +43,7 @@ class _ChannelsBody extends StatelessWidget {
     required this.scrollController,
     required this.onRefresh,
     required this.onSelectChannel,
+    required this.threadsPageBuilder,
     this.stepper,
   });
 
@@ -112,6 +122,7 @@ class _ChannelsBody extends StatelessWidget {
                   channels: loadedChannels,
                   currentPubkey: currentPubkey,
                   onSelectChannel: onSelectChannel,
+                  threadsPageBuilder: threadsPageBuilder,
                   soloSliver: soloSliver,
                   stepper: stepper,
                 ),
@@ -154,6 +165,7 @@ class _SliverChannelsList extends HookConsumerWidget {
   final List<Channel> channels;
   final String? currentPubkey;
   final Future<void> Function(Channel channel) onSelectChannel;
+  final ChannelThreadsPageBuilder threadsPageBuilder;
 
   /// Home's Solo chats, rendered at the Solo section's place in the order.
   /// Without it, Solo chats stay out of this list.
@@ -174,6 +186,7 @@ class _SliverChannelsList extends HookConsumerWidget {
     required this.channels,
     required this.currentPubkey,
     required this.onSelectChannel,
+    required this.threadsPageBuilder,
     this.soloSliver,
     this.optionsKey,
     this.stepper,
@@ -253,7 +266,9 @@ class _SliverChannelsList extends HookConsumerWidget {
 
     final sortState = ref.watch(channelSortProvider);
     final filters = ref.watch(channelFilterProvider);
-    useListenable(filters);
+    // The list reads only the store. A resume refresh notifies busy and
+    // settle and replaces the store with an equal one.
+    useListenableSelector(filters, () => filters?.store.encoded);
     final display = optionsKey == null
         ? const MessagesDisplay(messages: false)
         : ref.watch(messagesDisplayProvider);
@@ -455,30 +470,72 @@ class _SliverChannelsList extends HookConsumerWidget {
         teamId,
       _ => null,
     };
-    Widget row(Channel channel, String key, [VoidCallback? onTap]) {
+    // A tile whose inputs are unchanged reuses its widget, so a message in
+    // another channel doesn't rebuild it. Reused tiles tap through refs to the
+    // latest handlers, so they never run a stale one. Rows whose channel left
+    // the list are dropped, which bounds the cache by the current list.
+    final tileCache = useRef(<(String, bool), (Channel, Object, Widget)>{});
+    tileCache.value.removeWhere((key, _) => !sectionKeyOf.containsKey(key.$1));
+    final openLatest = useRef(openFilteredChannel)..value = openFilteredChannel;
+    final activityLatest = useRef<void Function(Channel)?>(null);
+    Widget row(
+      Channel channel,
+      String key, [
+      VoidCallback? onTap,
+      bool activity = false,
+    ]) {
       final unreadThread =
           targets[channel.id]?.section == MessagesActivitySection.threads;
-      return isSoloRow(channel)
-          ? SoloChatTile(
-              key: ValueKey(channel.id),
-              channel: channel,
-              hasActivityTarget: targets.containsKey(channel.id),
-              unreadThread: unreadThread,
-              onTap: onTap,
-            )
-          : _ChannelTile(
-              key: ValueKey(channel.id),
-              channel: channel,
-              isUnread: unreadChannelIds.contains(channel.id),
-              boldUnread:
-                  unreadThread || rowUnreadChannelIds.contains(channel.id),
-              hasAttention: attentionChannelIds.contains(channel.id),
-              hasActivityTarget: targets.containsKey(channel.id),
-              isMuted: mutedChannelIds.contains(channel.id),
-              currentPubkey: currentPubkey,
-              onTap: onTap ?? () => openFilteredChannel(channel),
-              sectionId: key.startsWith('group:') ? teamIdOf(key) : null,
-            );
+      final threadCount = targets[channel.id]?.threadCount ?? 0;
+      if (isSoloRow(channel)) {
+        return SoloChatTile(
+          key: ValueKey(channel.id),
+          channel: channel,
+          hasActivityTarget: targets.containsKey(channel.id),
+          unreadThread: unreadThread,
+          threadCount: threadCount,
+          onTap:
+              onTap ??
+              (activity ? () => activityLatest.value?.call(channel) : null),
+        );
+      }
+      final inputs = (
+        threadCount: threadCount,
+        isUnread: unreadChannelIds.contains(channel.id),
+        boldUnread: unreadThread || rowUnreadChannelIds.contains(channel.id),
+        hasAttention: attentionChannelIds.contains(channel.id),
+        hasActivityTarget: targets.containsKey(channel.id),
+        isMuted: mutedChannelIds.contains(channel.id),
+        currentPubkey: currentPubkey,
+        sectionId: key.startsWith('group:') ? teamIdOf(key) : null,
+      );
+      Widget tile(VoidCallback onTap) => _ChannelTile(
+        key: ValueKey(channel.id),
+        channel: channel,
+        threadCount: inputs.threadCount,
+        isUnread: inputs.isUnread,
+        boldUnread: inputs.boldUnread,
+        hasAttention: inputs.hasAttention,
+        hasActivityTarget: inputs.hasActivityTarget,
+        isMuted: inputs.isMuted,
+        currentPubkey: inputs.currentPubkey,
+        onTap: onTap,
+        sectionId: inputs.sectionId,
+      );
+      if (onTap != null) return tile(onTap);
+      final cacheKey = (channel.id, activity);
+      if (tileCache.value[cacheKey] case (
+        final c,
+        final i,
+        final widget,
+      ) when identical(c, channel) && i == inputs) {
+        return widget;
+      }
+      final widget = tile(
+        _tapVia(activity ? activityLatest : openLatest, channel),
+      );
+      tileCache.value[cacheKey] = (channel, inputs, widget);
+      return widget;
     }
 
     // [layoutId] keys the workspace's saved filter; it differs from the Team
@@ -578,10 +635,39 @@ class _SliverChannelsList extends HookConsumerWidget {
             placement: ChannelRoutePlacement.ordinary,
           );
 
-    void openActivity(Channel channel) {
+    Future<void> openActivity(Channel channel) async {
       final target = targets[channel.id];
       if (target == null) {
         openChat(channel);
+        return;
+      }
+      if (target.threadCount > 1) {
+        final pane = ConversationPaneScope.maybeOf(context);
+        if (pane != null) {
+          pane.open(
+            channel.id,
+            (_) => CoveredRouteKeyboardInsets(
+              child: threadsPageBuilder(
+                channelId: channel.id,
+                onGoToChannel: () => pane.open(
+                  channel.id,
+                  (_) => buildDetail(channel),
+                  reopen: true,
+                ),
+              ),
+            ),
+            reopen: true,
+          );
+          return;
+        }
+        final goToChannel = await Navigator.of(context).push<bool>(
+          MaterialPageRoute(
+            builder: (_) => CoveredRouteKeyboardInsets(
+              child: threadsPageBuilder(channelId: channel.id),
+            ),
+          ),
+        );
+        if (goToChannel == true && context.mounted) openChat(channel);
         return;
       }
       final hasPane = ConversationPaneScope.maybeOf(context) != null;
@@ -603,6 +689,8 @@ class _SliverChannelsList extends HookConsumerWidget {
         reopen: true,
       );
     }
+
+    activityLatest.value = openActivity;
 
     Widget? sectionFor(String key) {
       final rows = buckets[key] ?? const <Channel>[];
@@ -714,11 +802,8 @@ class _SliverChannelsList extends HookConsumerWidget {
             onToggle: () => toggleSection(section.key),
             channels: rows,
             isVisible: (_) => true,
-            buildRow: (channel, [onTap]) => row(
-              channel,
-              sectionKeyOf[channel.id]!,
-              onTap ?? () => openActivity(channel),
-            ),
+            buildRow: (channel, [onTap]) =>
+                row(channel, sectionKeyOf[channel.id]!, onTap, true),
             buildDetail: buildDetail,
             previewLimit: null,
             emptyLabel: '',

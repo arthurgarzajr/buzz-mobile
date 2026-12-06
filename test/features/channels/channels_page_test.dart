@@ -1,3 +1,5 @@
+import 'package:buzz/shared/widgets/covered_route_keyboard_insets.dart';
+import 'package:buzz/features/home/catch_up_page.dart';
 import '../../helpers/widget_helpers.dart';
 
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
@@ -17,7 +19,7 @@ import 'package:buzz/shared/hosted/known_communities_provider.dart';
 import 'package:buzz/shared/hosted/organization_sign_in.dart';
 import 'package:buzz/features/agents/agents_page.dart';
 import 'package:buzz/features/activity/activity_provider.dart';
-import 'package:buzz/features/activity/feed_item.dart';
+import 'package:buzz/shared/activity/feed_item.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
 import 'package:buzz/features/channels/channel_sections/section_reorder_sheet.dart';
 import 'package:buzz/features/channels/conversation_row_icon.dart';
@@ -45,6 +47,8 @@ import '../profile/presence_snapshot_test.dart'
 
 import 'dart:io';
 import 'dart:ui' as ui;
+
+import 'package:clock/clock.dart';
 
 import 'package:buzz/shared/widgets/buzz_sheet_header.dart';
 import 'package:buzz/shared/widgets/concentric_sheet_surface.dart';
@@ -92,6 +96,7 @@ import 'package:buzz/shared/widgets/buzz_loading_indicator.dart';
 import 'package:buzz/shared/widgets/frosted_app_bar.dart';
 import 'package:buzz/shared/widgets/ios_navigation_bar.dart';
 import 'package:buzz/shared/widgets/skeleton.dart';
+import 'package:buzz/shared/widgets/bee_refresh_indicator.dart';
 import 'package:buzz/shared/verified_profiles/verified_profile_directory.dart';
 
 import '../../shared/community/community_storage_test.dart'
@@ -107,6 +112,7 @@ part 'channels_page_test/filter_feedback_tests.dart';
 part 'channels_page_test/home_community_flight.dart';
 part 'channels_page_test/read_seed_journey.dart';
 part 'channels_page_test/messages_activity_journey.dart';
+part 'channels_page_test/live_list_work.dart';
 
 Future<void> _chooseSectionOption(
   WidgetTester tester,
@@ -160,6 +166,7 @@ void main() {
     SharedPreferences? prefs,
   }) {
     final channelsPage = ChannelsPage(
+      threadsPageBuilder: ChannelThreadsPage.new,
       settingsPageBuilder: _buildSettingsPage,
       communityInvitePageBuilder: (_) =>
           const Scaffold(body: Text('Invite destination')),
@@ -260,6 +267,7 @@ void main() {
   ];
 
   _messagesActivityJourney(buildTestable, () => emptyPrefs, testChannels);
+  _liveListWorkTests(buildTestable, testChannels);
 
   testWidgets('See all uses the portrait row throughout the route push', (
     tester,
@@ -636,6 +644,45 @@ void main() {
     (overrides) => buildTestable(overrides: overrides),
     testChannels,
   );
+
+  testWidgets('a filter refresh that reads the same store keeps the list', (
+    tester,
+  ) async {
+    final manager = _filterTestManager(cached: ChannelFilterStore.empty())
+      ..ready = true;
+    await tester.pumpWidget(
+      buildTestable(
+        overrides: [
+          channelsProvider.overrideWith(() => _FakeNotifier(testChannels)),
+          channelFilterProvider.overrideWithValue(manager),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    var listBuilds = 0;
+    final previous = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, _) {
+      if (element.widget.runtimeType.toString() == '_SliverChannelsList') {
+        listBuilds++;
+      }
+    };
+    addTearDown(() => debugOnRebuildDirtyWidget = previous);
+
+    // A resume refresh notifies busy, then settles on an equal store.
+    await manager.refresh();
+    await tester.pumpAndSettle();
+    expect(listBuilds, 0);
+
+    await manager.save('channels', ChannelFilterMode.unreads);
+    await tester.pumpAndSettle();
+    expect(listBuilds, greaterThan(0));
+    expect(find.text('general'), findsNothing);
+
+    debugOnRebuildDirtyWidget = previous;
+    await tester.pumpWidget(const SizedBox());
+    manager.dispose();
+  });
 
   testWidgets('read-only filter retains an empty header when no chats match', (
     tester,
@@ -2004,8 +2051,12 @@ void main() {
         expect(find.byType(ReorderableListView), findsOneWidget);
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
-        final newMenu = find.byKey(const ValueKey('messages-header-new'));
-        expect(ModalRoute.of(tester.element(newMenu))!.isCurrent, isTrue);
+        final options = find.byWidgetPredicate(
+          (w) =>
+              w is IosGlassNavigationButton &&
+              w.semanticLabel == 'Messages options',
+        );
+        expect(ModalRoute.of(tester.element(options))!.isCurrent, isTrue);
         expect(tester.takeException(), isNull);
       } finally {
         debugDefaultTargetPlatformOverride = null;

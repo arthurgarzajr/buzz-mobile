@@ -40,6 +40,8 @@ class TrailingImageGallery {
   const TrailingImageGallery({required this.content, required this.items});
 }
 
+final _galleryImagePattern = RegExp(r'^!\[([^\]]*)\]\((https?://[^)\s]+)\)$');
+
 /// Groups trailing images, optionally including videos for message stacks.
 TrailingImageGallery? extractTrailingImageGallery(
   String content,
@@ -48,6 +50,7 @@ TrailingImageGallery? extractTrailingImageGallery(
   bool includeSinglePhoto = false,
   bool includeSingleVideo = false,
 }) {
+  if (!content.contains('![')) return null;
   final lines = content.split('\n');
   var cursor = lines.length - 1;
   while (cursor >= 0 && lines[cursor].trim().isEmpty) {
@@ -55,9 +58,8 @@ TrailingImageGallery? extractTrailingImageGallery(
   }
 
   final items = <MessageGalleryItem>[];
-  final imagePattern = RegExp(r'^!\[([^\]]*)\]\((https?://[^)\s]+)\)$');
   while (cursor >= 0) {
-    final match = imagePattern.firstMatch(lines[cursor].trim());
+    final match = _galleryImagePattern.firstMatch(lines[cursor].trim());
     if (match == null) break;
     // CommonMark unescapes link destinations, as it does labels below.
     final url = unshieldMarkdownEscapes(shieldMarkdownEscapes(match.group(2)!));
