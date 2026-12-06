@@ -70,17 +70,38 @@ abstract class ExtensionHost {
   /// Historical matches, then live events, deduplicated by id, from the
   /// active identity's relay.
   ///
+  /// [onStoredEventsDelivered] is called once, after the relay has sent
+  /// every stored match for every filter (each REQ's EOSE) and those events
+  /// have been emitted, so an extension can tell "still loading" from
+  /// "nothing stored". It is not called again when the host reopens the
+  /// subscription, and never after the stream has emitted an error or closed.
+  ///
   /// Cancelling the subscription closes the relay subscription. The stream
   /// survives reconnects, and ends when the active identity changes:
-  /// subscribe again after [identityChanges] emits. It emits an error when
-  /// there is no active identity or the relay refuses the subscription.
-  Stream<ExtensionEvent> subscribe(List<ExtensionFilter> filters);
+  /// subscribe again after [identityChanges] emits.
+  ///
+  /// The stream emits these errors:
+  ///
+  /// - [StateError] when there is no active identity, then closes.
+  /// - [ExtensionSubscriptionClosed] when the relay refuses or ends the
+  ///   subscription for one filter. Other filters keep delivering.
+  /// - Other errors when a filter's subscription can't be opened.
+  Stream<ExtensionEvent> subscribe(
+    List<ExtensionFilter> filters, {
+    void Function()? onStoredEventsDelivered,
+  });
 
   /// Signs [event] with the active identity (the extension never sees keys),
   /// sends it to the active relay, and completes with the signed event once
   /// the relay accepts it.
   ///
-  /// Throws when there is no active identity or the relay rejects the event.
+  /// Throws:
+  ///
+  /// - [StateError] when there is no active identity.
+  /// - [ExtensionPublishRejected] when the relay refuses the event. It was
+  ///   not stored.
+  /// - Other errors when the relay is unreachable or doesn't answer in time.
+  ///   After a timeout the event may or may not have been stored.
   Future<ExtensionEvent> publish(ExtensionUnsignedEvent event);
 
   /// The app's own widgets, so extension pages match the rest of the app.
@@ -192,4 +213,26 @@ abstract class ExtensionWidgets {
 
   /// The display name for [pubkey], falling back as the app does elsewhere.
   Widget displayName(String pubkey, {TextStyle? style});
+}
+
+/// The relay refused or ended a subscription, with its CLOSED [message], for
+/// example `restricted: not a member`.
+class ExtensionSubscriptionClosed implements Exception {
+  const ExtensionSubscriptionClosed(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'Relay closed the subscription: $message';
+}
+
+/// The relay refused a published event, with its OK [message], for example
+/// `blocked: not allowed`. The event was not stored.
+class ExtensionPublishRejected implements Exception {
+  const ExtensionPublishRejected(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'Relay rejected the event: $message';
 }

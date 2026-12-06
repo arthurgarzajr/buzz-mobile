@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../helpers/fake_relay.dart';
@@ -21,6 +22,7 @@ import '../../helpers/widget_helpers.dart';
 
 const _counterId = 'extension-destination-example.counter-counter';
 const _tally = 'example.counter';
+const _bonus = 'example.bonus';
 
 void main() {
   testWidgets('extension destinations join the tab bar only when compiled in', (
@@ -91,6 +93,23 @@ void main() {
           ['t', _tally],
         ],
       ),
+      // Only the second filter matches this one.
+      relay.sign(
+        kind: 7,
+        createdAt: now - 50,
+        tags: [
+          ['t', _bonus],
+        ],
+      ),
+      // Both filters match this one; it still counts once.
+      relay.sign(
+        kind: 7,
+        createdAt: now - 40,
+        tags: [
+          ['t', _tally],
+          ['t', _bonus],
+        ],
+      ),
     ]);
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
@@ -121,8 +140,10 @@ void main() {
     await tester.tap(find.bySemanticsIdentifier(_counterId));
     await tester.pumpAndSettle();
     expect(find.text('Acting as ${relay.pubkey}'), findsOneWidget);
-    expect(find.text('Count: 1'), findsOneWidget);
+    expect(find.text('Count: 3'), findsOneWidget);
     expect(find.text('from another member'), findsOneWidget);
+    // Stored events end once, after both filters' stored events arrived.
+    expect(find.text('Stored: 3 (1 signal)'), findsOneWidget);
     // Omitted filter fields stay off the wire, and tag letters gain `#`.
     expect(
       relay.reqs.map((req) => req.skip(2).toList()),
@@ -145,13 +166,13 @@ void main() {
     ]);
     expect(find.text('Published ${mine.id}'), findsOneWidget);
     // The relay's echo of our own event arrives once, live.
-    expect(find.text('Count: 2'), findsOneWidget);
+    expect(find.text('Count: 4'), findsOneWidget);
 
     relay.rejectNext('blocked: not allowed');
     await tester.tap(find.text('Add'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('not allowed'), findsOneWidget);
-    expect(find.text('Count: 2'), findsOneWidget);
+    expect(find.text('Rejected: blocked: not allowed'), findsOneWidget);
+    expect(find.text('Count: 4'), findsOneWidget);
 
     // A session rebuilt for the same identity drops its REQs. The stream
     // reopens on the new one without repeating what it already showed.
@@ -159,7 +180,8 @@ void main() {
       tester.element(find.text('Add')),
     ).invalidate(relaySessionProvider);
     await tester.pumpAndSettle();
-    expect(find.text('Count: 2'), findsOneWidget);
+    expect(find.text('Count: 4'), findsOneWidget);
+    expect(find.text('Stored: 3 (1 signal)'), findsOneWidget);
     relay.deliver(
       relay.sign(
         kind: 7,
@@ -171,13 +193,26 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Count: 3'), findsOneWidget);
+    expect(find.text('Count: 5'), findsOneWidget);
 
-    // Leaving the destination cancels the stream, which closes its REQ.
+    // Leaving the destination cancels the stream, which closes its REQs.
     expect(relay.liveFilters.where(_tallies), hasLength(1));
     await tester.pageBack();
     await tester.pumpAndSettle();
     expect(relay.liveFilters.where(_tallies), isEmpty);
+
+    // Switching identity ends the stream, so nothing read for the previous
+    // identity reaches the extension under the new one.
+    await tester.tap(find.bySemanticsIdentifier(_counterId));
+    await tester.pumpAndSettle();
+    expect(find.text('Count: 5'), findsOneWidget);
+    final other = nostr.Keys.generate();
+    ProviderScope.containerOf(tester.element(find.text('Add')))
+        .read(relayConfigProvider.notifier)
+        .update(baseUrl: 'https://relay.test', nsec: other.nsec);
+    await tester.pumpAndSettle();
+    expect(find.text('Acting as ${other.public}'), findsOneWidget);
+    expect(find.text('Subscription ended'), findsOneWidget);
     semantics.dispose();
   });
 }
@@ -235,19 +270,36 @@ class _CounterPage extends HookWidget {
   Widget build(BuildContext context) {
     final events = useState(const <ExtensionEvent>[]);
     final status = useState('');
+    final stored = useState<int?>(null);
+    final signals = useState(0);
     useEffect(() {
       final subscription = host
-          .subscribe(const [
-            // Any kind: a tally may come from any client.
-            ExtensionFilter(
-              tags: {
-                't': [_tally],
-              },
-            ),
-          ])
+          .subscribe(
+            const [
+              // Any kind: a tally may come from any client.
+              ExtensionFilter(
+                tags: {
+                  't': [_tally],
+                },
+              ),
+              ExtensionFilter(
+                kinds: [7],
+                tags: {
+                  't': [_bonus],
+                },
+              ),
+            ],
+            onStoredEventsDelivered: () {
+              stored.value = events.value.length;
+              signals.value++;
+            },
+          )
           .listen(
             (event) => events.value = [...events.value, event],
             onError: (Object error) => status.value = '$error',
+            onDone: () => status.value = status.value.isEmpty
+                ? 'Subscription ended'
+                : '${status.value}; subscription ended',
           );
       return subscription.cancel;
     }, [host]);
@@ -263,6 +315,8 @@ class _CounterPage extends HookWidget {
           ),
         );
         status.value = 'Published ${event.id}';
+      } on ExtensionPublishRejected catch (rejection) {
+        status.value = 'Rejected: ${rejection.message}';
       } catch (error) {
         status.value = '$error';
       }
@@ -272,7 +326,12 @@ class _CounterPage extends HookWidget {
       children: [
         Text('Acting as ${host.identity?.pubkey}'),
         Text('Count: ${events.value.length}'),
-        for (final event in events.value.take(1)) ...[
+        if (stored.value != null)
+          Text('Stored: ${stored.value} (${signals.value} signal)'),
+        for (final event
+            in events.value
+                .where((event) => event.content.isNotEmpty)
+                .take(1)) ...[
           host.widgets.avatar(event.pubkey),
           host.widgets.displayName(event.pubkey),
           host.widgets.markdown(event.content),

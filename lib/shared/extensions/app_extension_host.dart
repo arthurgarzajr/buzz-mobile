@@ -55,9 +55,13 @@ class AppExtensionHost implements ExtensionHost {
   Stream<ExtensionIdentity?> get identityChanges => _identityChanges.stream;
 
   @override
-  Stream<ExtensionEvent> subscribe(List<ExtensionFilter> filters) {
+  Stream<ExtensionEvent> subscribe(
+    List<ExtensionFilter> filters, {
+    void Function()? onStoredEventsDelivered,
+  }) {
     final subscription = _ExtensionSubscription(
       filters,
+      onStoredEventsDelivered: onStoredEventsDelivered,
       session: () => _ref.read(relaySessionProvider.notifier),
       hasIdentity: () => identity != null,
       onDone: _subscriptions.remove,
@@ -78,13 +82,20 @@ class AppExtensionHost implements ExtensionHost {
     );
     NostrEvent? signed;
     // The relay's OK carries only the event id, so keep the signed event.
-    await relay.submit(
-      kind: event.kind,
-      content: event.content,
-      tags: event.tags,
-      createdAt: event.createdAt,
-      onSigned: (value) => signed = value,
-    );
+    try {
+      await relay.submit(
+        kind: event.kind,
+        content: event.content,
+        tags: event.tags,
+        createdAt: event.createdAt,
+        onSigned: (value) => signed = value,
+      );
+    } on RelayEventRejectedException catch (error, stackTrace) {
+      Error.throwWithStackTrace(
+        ExtensionPublishRejected(error.message),
+        stackTrace,
+      );
+    }
     return extensionEventFrom(signed!);
   }
 
@@ -114,15 +125,27 @@ class AppExtensionHost implements ExtensionHost {
 class _ExtensionSubscription {
   _ExtensionSubscription(
     this._filters, {
+    required void Function()? onStoredEventsDelivered,
     required RelaySessionNotifier Function() session,
     required bool Function() hasIdentity,
     required void Function(_ExtensionSubscription) onDone,
   }) : _session = session,
        _hasIdentity = hasIdentity,
        _onDone = onDone {
-    _controller = StreamController<ExtensionEvent>(
-      onListen: _open,
-      onCancel: close,
+    _controller = StreamController<Object>(onListen: _open, onCancel: close);
+    // The end-of-stored-events marker travels in the stream, so the callback
+    // runs only after the listener has every stored event, and never after
+    // the listener has gone.
+    stream = _controller.stream.transform(
+      StreamTransformer.fromHandlers(
+        handleData: (item, sink) {
+          if (item is ExtensionEvent) {
+            sink.add(item);
+          } else {
+            onStoredEventsDelivered?.call();
+          }
+        },
+      ),
     );
   }
 
@@ -130,35 +153,48 @@ class _ExtensionSubscription {
   final RelaySessionNotifier Function() _session;
   final bool Function() _hasIdentity;
   final void Function(_ExtensionSubscription) _onDone;
-  late final StreamController<ExtensionEvent> _controller;
+  late final StreamController<Object> _controller;
+  late final Stream<ExtensionEvent> stream;
   final _cleanups = <void Function()>[];
   final _seen = <String>{};
   var _closed = false;
 
+  /// Whether the stream has had its end-of-stored-events marker or an
+  /// error, after either of which the marker never goes out.
+  var _storedSettled = false;
+
   /// The session context the open REQs belong to; null before [_open].
   int? _generation;
 
-  Stream<ExtensionEvent> get stream => _controller.stream;
-
   Future<void> _open() async {
     if (!_hasIdentity()) {
-      _controller.addError(StateError('No active identity to subscribe as'));
+      _fail(StateError('No active identity to subscribe as'));
       close();
       return;
     }
     final session = _session();
     final generation = _generation = session.contextGeneration;
     bool current() => !_closed && _generation == generation;
-    for (final filter in _filters) {
+    // Filters whose REQ reached EOSE on this session context.
+    final stored = <int>{};
+    void storedFor(int index) {
+      if (!current() || !stored.add(index)) return;
+      if (stored.length == _filters.length) _settleStored();
+    }
+
+    if (_filters.isEmpty) _settleStored();
+    for (final (index, filter) in _filters.indexed) {
       if (!current()) return;
       try {
-        final cleanup = await session.subscribe(
+        final cleanup = await session.subscribeWithStatus(
           relayFilterFrom(filter),
           _deliver,
           onClosed: (message) {
-            if (!_closed) {
-              _controller.addError(ExtensionSubscriptionClosed(message));
-            }
+            if (current()) _fail(ExtensionSubscriptionClosed(message));
+          },
+          // Each EOSE reports ready after its stored events are delivered.
+          onStatusChanged: (status) {
+            if (status == RelaySubscriptionStatus.ready) storedFor(index);
           },
         );
         // Cancelled or reopened while the REQ was opening.
@@ -168,9 +204,20 @@ class _ExtensionSubscription {
           cleanup();
         }
       } catch (error, stackTrace) {
-        if (current()) _controller.addError(error, stackTrace);
+        if (current()) _fail(error, stackTrace);
       }
     }
+  }
+
+  void _settleStored() {
+    if (_closed || _storedSettled) return;
+    _storedSettled = true;
+    _controller.add(const _StoredEventsDelivered());
+  }
+
+  void _fail(Object error, [StackTrace? stackTrace]) {
+    _storedSettled = true;
+    _controller.addError(error, stackTrace);
   }
 
   /// Reopens the REQs when the session was rebuilt under them. Events seen
@@ -201,14 +248,9 @@ class _ExtensionSubscription {
   }
 }
 
-/// The relay ended a subscription for good, with its CLOSED [message].
-class ExtensionSubscriptionClosed implements Exception {
-  const ExtensionSubscriptionClosed(this.message);
-
-  final String message;
-
-  @override
-  String toString() => 'Relay closed the subscription: $message';
+/// Marks the end of stored events in a subscription's internal stream.
+class _StoredEventsDelivered {
+  const _StoredEventsDelivered();
 }
 
 /// The relay filter for [filter]. Omitted fields stay omitted on the wire,

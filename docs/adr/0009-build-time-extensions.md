@@ -19,6 +19,8 @@ The API in `packages/buzz_extension_api` is a contract with code outside this re
 
 Extensions run with the app's privileges: they can publish any event as the active identity. Whoever builds with an extension is responsible for reviewing it, as for any other dependency.
 
-A subscription belongs to the identity it started under and ends when the active identity changes, so an extension must subscribe again after `identityChanges` emits. Reconnects and session rebuilds for the same identity are handled by the host.
+A subscription belongs to the identity it started under and ends when the active identity changes, so an extension must subscribe again after `identityChanges` emits. Reconnects and session rebuilds for the same identity are handled by the host. A subscription signals once, through `onStoredEventsDelivered`, when every filter's stored events have arrived, so an extension can tell an empty result from one still loading without guessing with a timer.
+
+Relay refusals reach extensions as the API's own types, `ExtensionSubscriptionClosed` and `ExtensionPublishRejected`, so an extension can handle them without depending on the app's relay code. Having no active identity is a `StateError`.
 
 Extension destinations appear as additional buttons beside the native iOS Home and Messages tabs rather than inside them, because those tabs are a native control that knows only its two items. Each entry carries the accessibility identifier `extension-destination-<extension id>-<destination id>` for UI automation.
