@@ -4714,6 +4714,7 @@ void main() {
   );
 
   testWidgets('bolds and clears unread channel labels', (tester) async {
+    final semantics = tester.ensureSemantics();
     final channels = [
       Channel(
         id: '1',
@@ -4766,6 +4767,11 @@ void main() {
       tester.widget<Text>(find.text('general')).style?.color,
       const Color(0xFFFFFFFF),
     );
+    // A screen reader hears the row as a button, and hears that it is unread.
+    expect(
+      tester.getSemantics(find.byKey(const ValueKey('1'))),
+      isSemantics(label: 'general', value: 'Unread', isButton: true),
+    );
 
     expect(
       tester.widget<Text>(find.text('Team')).style?.color,
@@ -4791,6 +4797,11 @@ void main() {
       tester.widget<Text>(find.text('general')).style?.color,
       const Color(0xFFC7C7C7),
     );
+    expect(
+      tester.getSemantics(find.byKey(const ValueKey('1'))),
+      isSemantics(label: 'general', value: '', isButton: true),
+    );
+    semantics.dispose();
   });
 
   for (final viaChannelRead in [false, true]) {
@@ -4872,8 +4883,12 @@ void main() {
           findsOneWidget,
         );
         expect(
-          tester.getSemantics(find.byKey(const ValueKey('1'))).value,
-          'Needs your attention',
+          tester.getSemantics(find.byKey(const ValueKey('1'))),
+          isSemantics(
+            label: 'general',
+            value: 'Needs your attention',
+            isButton: true,
+          ),
         );
 
         if (viaChannelRead) {

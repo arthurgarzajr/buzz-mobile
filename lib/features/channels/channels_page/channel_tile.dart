@@ -78,9 +78,14 @@ class _ChannelTile extends ConsumerWidget {
               onLongPress: nativeHold
                   ? () => _showChannelActions(context, ref)
                   : null,
+              button: true,
               selected: selected,
+              // Unread follows the bold label, so a screen reader hears what
+              // the row shows.
               value: hasAttention || hasActivityTarget
                   ? 'Needs your attention'
+                  : boldUnread
+                  ? 'Unread'
                   : null,
               child: InkWell(
                 borderRadius: BorderRadius.circular(Radii.container),
