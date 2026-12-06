@@ -541,17 +541,27 @@ class HomePage extends HookConsumerWidget {
         selectedTab.value = selected;
       },
     );
-    // Destinations from compiled-in extensions sit after Home and Messages.
+    // Destinations from compiled-in extensions sit after Home and Messages,
+    // and scroll when more than fit beside them.
     Widget tabBar() => extensionDestinations.isEmpty
         ? navigationBar(Axis.horizontal)
         : Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               navigationBar(Axis.horizontal),
-              for (final extension in extensionDestinations) ...[
-                const SizedBox(width: Grid.xs),
-                ExtensionDestinationButton(destination: extension),
-              ],
+              Flexible(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final extension in extensionDestinations) ...[
+                        const SizedBox(width: Grid.xs),
+                        ExtensionDestinationButton(destination: extension),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
             ],
           );
     final workspace = DuoWorkspaceScaffold(
@@ -688,7 +698,10 @@ class HomePage extends HookConsumerWidget {
                   strip: strip,
                   preferredListWidth: sidebarWidth,
                   expandList: expandHome,
-                  listToolbarSlots: hasRail && wide ? 2 : 0,
+                  // The rail's community, New and extension buttons.
+                  listToolbarSlots: hasRail && wide
+                      ? 2 + extensionDestinations.length
+                      : 0,
                   emptyContent: strip == null
                       ? null
                       : Image.asset(

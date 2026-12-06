@@ -68,24 +68,34 @@ abstract class ExtensionHost {
   Stream<ExtensionIdentity?> get identityChanges;
 
   /// Historical matches, then live events, deduplicated by id, from the
-  /// active identity's relay.
+  /// active identity's relay. All [filters] go to the relay as one
+  /// subscription, so an event that matches several arrives once, and each
+  /// filter keeps its own [ExtensionFilter.limit].
+  ///
+  /// Events are delivered as the relay sent them: the app does not verify
+  /// their ids or signatures. Verify them before trusting an author.
   ///
   /// [onStoredEventsDelivered] is called once, after the relay has sent
-  /// every stored match for every filter (each REQ's EOSE) and those events
-  /// have been emitted, so an extension can tell "still loading" from
-  /// "nothing stored". It is not called again when the host reopens the
-  /// subscription, and never after the stream has emitted an error or closed.
+  /// every stored match (its EOSE) and those events have been emitted, so an
+  /// extension can tell "still loading" from "nothing stored". If the
+  /// connection drops before then, the host asks again for everything, and
+  /// the callback waits for that answer. It is not called again when the
+  /// host reopens the subscription, and never after the stream has emitted
+  /// an error or closed.
   ///
   /// Cancelling the subscription closes the relay subscription. The stream
-  /// survives reconnects, and ends when the active identity changes:
-  /// subscribe again after [identityChanges] emits.
+  /// survives reconnects: once stored events have been delivered, each filter
+  /// resumes from shortly before the newest event it matched instead of
+  /// fetching history again. It ends when the active identity changes, without
+  /// emitting anything still buffered for the previous identity: subscribe
+  /// again after [identityChanges] emits.
   ///
-  /// The stream emits these errors:
+  /// The stream emits these errors, then closes:
   ///
-  /// - [StateError] when there is no active identity, then closes.
+  /// - [StateError] when there is no active identity.
   /// - [ExtensionSubscriptionClosed] when the relay refuses or ends the
-  ///   subscription for one filter. Other filters keep delivering.
-  /// - Other errors when a filter's subscription can't be opened.
+  ///   subscription.
+  /// - Other errors when the subscription can't be opened.
   Stream<ExtensionEvent> subscribe(
     List<ExtensionFilter> filters, {
     void Function()? onStoredEventsDelivered,
@@ -93,15 +103,19 @@ abstract class ExtensionHost {
 
   /// Signs [event] with the active identity (the extension never sees keys),
   /// sends it to the active relay, and completes with the signed event once
-  /// the relay accepts it.
+  /// the relay accepts it. Publishing an identical event while the first is
+  /// still on its way completes both calls with the same event.
   ///
   /// Throws:
   ///
   /// - [StateError] when there is no active identity.
+  /// - [ExtensionRelayUnavailable] when the app is not connected to the
+  ///   relay, for example offline or before it has signed in to the relay.
+  ///   The event was not sent, so publishing it again later is safe.
   /// - [ExtensionPublishRejected] when the relay refuses the event. It was
   ///   not stored.
-  /// - Other errors when the relay is unreachable or doesn't answer in time.
-  ///   After a timeout the event may or may not have been stored.
+  /// - Other errors when the connection drops or the relay doesn't answer in
+  ///   time. The event may or may not have been stored.
   Future<ExtensionEvent> publish(ExtensionUnsignedEvent event);
 
   /// The app's own widgets, so extension pages match the rest of the app.
@@ -158,12 +172,13 @@ class ExtensionFilter {
   final int? until;
 
   /// Most stored events to return before live ones; `null` leaves it to the
-  /// relay. Omitted fields are omitted from the relay filter too, so a filter
+  /// relay, and `0` asks for live events only. Omitted fields are omitted from the relay filter too, so a filter
   /// without [kinds] matches every kind.
   final int? limit;
 }
 
-/// A signed relay event (NIP-01).
+/// A signed relay event (NIP-01), as the relay sent it. The app does not
+/// verify [id] or [sig].
 class ExtensionEvent {
   const ExtensionEvent({
     required this.id,
@@ -235,4 +250,16 @@ class ExtensionPublishRejected implements Exception {
 
   @override
   String toString() => 'Relay rejected the event: $message';
+}
+
+/// The app had no connection to the relay it could publish on, for example
+/// offline or before it signed in to the relay. The event was not sent, so
+/// publishing it again later is safe.
+class ExtensionRelayUnavailable implements Exception {
+  const ExtensionRelayUnavailable([this.message = 'not connected']);
+
+  final String message;
+
+  @override
+  String toString() => 'Relay unavailable: $message';
 }
