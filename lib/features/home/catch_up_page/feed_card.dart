@@ -4,16 +4,18 @@ class _FeedCard extends HookConsumerWidget {
   const _FeedCard({
     required super.key,
     required this.item,
-    required this.anchor,
+    this.anchor,
     required this.strokeColor,
     required this.cardColor,
+    this.openOnStack = false,
   });
 
   /// Held by the [_VisibleHomeValue] above while Home is hidden, so a post
   /// that arrives meanwhile neither rebuilds nor animates this card.
   final CatchUpEntry? item;
   final Color strokeColor, cardColor;
-  final GlobalKey anchor;
+  final GlobalKey? anchor;
+  final bool openOnStack;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final duoRoute =
@@ -97,7 +99,9 @@ class _FeedCard extends HookConsumerWidget {
         item.id,
         ...item.marks.keys,
       ]);
-      final source = item.id == 'source:${item.channel.id}';
+      // Solo shows one message, so it must never advance a channel frontier.
+      final source =
+          item.section != 'Solo' && item.id == 'source:${item.channel.id}';
       final ordinaryRecap = source && !item.channel.isDm;
       String? frontier;
       if (ordinaryRecap) {
@@ -188,14 +192,15 @@ class _FeedCard extends HookConsumerWidget {
         focusComposer: focusComposer || phoneThread,
         initialThreadRootId: forumReply
             ? threadRootId ?? item.replyRootId
-            : thread,
-        initialThreadRouteBehavior: compactThread || duoRoute || pane == null
+            : thread ?? (openOnStack ? item.replyHeadId : null),
+        initialThreadRouteBehavior:
+            openOnStack || compactThread || duoRoute || pane == null
             ? InitialThreadRouteBehavior.replaceCurrentRoute
             : InitialThreadRouteBehavior.push,
       );
-      if (duoRoute) {
+      if (duoRoute && !openOnStack) {
         openDuoRoute(destination);
-      } else if (compactThread) {
+      } else if (openOnStack || compactThread) {
         Navigator.of(
           context,
         ).push(MaterialPageRoute<void>(builder: destination));
@@ -209,32 +214,43 @@ class _FeedCard extends HookConsumerWidget {
       NostrEvent event,
       Widget Function(double, TimelineMessage) child, {
       Widget Function(Widget)? wrapMessage,
+      Widget? trailing,
       double avatarGutter = 0,
     }) => _VisibleHomeValue<List<NostrEvent>>(
       key: ValueKey((channelId, event.id)),
       initial: const [],
       equals: listEquals,
       read: (ref) => ref.watch(
-        catchUpMessageAuxProvider((channelId: channelId, messageId: event.id)),
+        (openOnStack
+            ? channelThreadPreviewAuxProvider
+            : catchUpMessageAuxProvider)((
+          channelId: channelId,
+          messageId: event.id,
+        )),
       ),
       builder: (aux) => HookConsumer(
         builder: (context, ref, _) {
           final hasEdit = aux.any((e) => e.kind == EventKind.streamMessageEdit);
-          final events = hasEdit ? [event, ...aux] : const <NostrEvent>[];
+          final formatPreview = openOnStack || hasEdit;
+          final events = formatPreview
+              ? mergeThreadEvents([event], aux)
+              : const <NostrEvent>[];
           final authority = useEditAuthority(ref, events);
-          final message =
-              (hasEdit
-                  ? formatTimeline(
-                      events,
-                      agentOwners: authority.owners,
-                      relayPubkey: authority.relayKey,
-                    ).where((m) => m.id == event.id).firstOrNull
-                  : null) ??
-              _originalMessage(event);
+          final formatted = formatPreview
+              ? formatTimeline(
+                  events,
+                  currentPubkey: viewer,
+                  agentOwners: authority.owners,
+                  relayPubkey: authority.relayKey,
+                ).where((m) => m.id == event.id).firstOrNull
+              : null;
+          if (openOnStack && formatted == null) return const SizedBox.shrink();
+          final message = formatted ?? _originalMessage(event);
           return _ReactionBubble(
             live: catchUpMessageReactions(aux, event.id, viewer),
             wrapMessage: wrapMessage,
             avatarGutter: avatarGutter,
+            trailing: trailing,
             strokeColor: strokeColor,
             channelId: channelId,
             message: message,
@@ -323,7 +339,9 @@ class _FeedCard extends HookConsumerWidget {
         },
       ),
     );
-    Widget senderAvatar(String author, {double size = 64}) {
+    // [still] draws preset and animated artwork as its poster, for small
+    // summary portraits that shouldn't start a video player each.
+    Widget senderAvatar(String author, {double size = 64, bool still = false}) {
       return ExcludeSemantics(
         child: Consumer(
           builder: (context, ref, _) {
@@ -335,6 +353,7 @@ class _FeedCard extends HookConsumerWidget {
             final fallback = Center(
               child: Text(
                 (profile?.label ?? shortPubkey(author)).characters.first,
+                textScaler: TextScaler.noScaling,
                 style: _recapSpacing.copyWith(fontSize: size * .4),
               ),
             );
@@ -342,14 +361,23 @@ class _FeedCard extends HookConsumerWidget {
             if (usesInsetAgentArtwork(poster) || descriptor != null) {
               const inset = 2.0;
               final Widget artwork;
-              if (usesInsetAgentArtwork(poster)) {
+              if (still && usesInsetAgentArtwork(poster)) {
+                artwork = AvatarClip(
+                  isAgent: true,
+                  child: AvatarImageContent(
+                    imageUrl: poster,
+                    preferThumbnail: true,
+                    fallback: fallback,
+                  ),
+                );
+              } else if (usesInsetAgentArtwork(poster)) {
                 artwork = PresetAgentAvatar(
                   imageUrl: poster!,
                   size: size - 2 * inset,
                   artworkScale: 1,
                   fallback: fallback,
                 );
-              } else if (MediaQuery.disableAnimationsOf(context)) {
+              } else if (still || MediaQuery.disableAnimationsOf(context)) {
                 artwork = AvatarImageContent(
                   imageUrl: poster,
                   fallback: fallback,
@@ -417,6 +445,7 @@ class _FeedCard extends HookConsumerWidget {
       item.author,
       face,
       ...shownPeers,
+      ...item.overflowAuthors,
       ...item.channelMessages.map((event) => event.pubkey),
     });
     return Semantics(
@@ -452,8 +481,10 @@ class _FeedCard extends HookConsumerWidget {
                   exchange:
                       (item.section == 'Thread replies' ||
                           item.section == 'Channels' ||
+                          item.section == 'Solo' ||
                           (item.section == 'DMs' && item.threadId != null))
                       ? _ThreadExchange(
+                          cachedPreview: openOnStack,
                           item: item,
                           avatar: senderAvatar,
                           openThread: (id) => openMessage(
@@ -467,6 +498,7 @@ class _FeedCard extends HookConsumerWidget {
                   sender:
                       (item.section == 'Thread replies' ||
                           item.section == 'Channels' ||
+                          item.section == 'Solo' ||
                           (item.section == 'DMs' && item.threadId != null))
                       ? null
                       : groupAvatar
@@ -562,6 +594,7 @@ class _SelectedEntry {
             a.kind == b.kind &&
             a.at == b.at &&
             _sameTags(a.tags, b.tags) &&
+            listEquals(a.overflowAuthors, b.overflowAuthors) &&
             mapEquals(a.marks, b.marks) &&
             a.channelMessages.length == b.channelMessages.length &&
             Iterable<int>.generate(a.channelMessages.length).every((i) {
