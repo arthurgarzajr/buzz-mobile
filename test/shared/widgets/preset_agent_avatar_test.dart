@@ -91,24 +91,24 @@ class _ClipHarness {
     );
   });
 
-  Widget avatar(String poster, {bool cache = true}) => ProviderScope(
-    overrides: [
-      mediaDiskCacheProvider.overrideWithValue(cache ? disk : null),
-      mediaHttpClientProvider.overrideWithValue(client),
-    ],
-    child: MaterialApp(
-      home: PresetAgentAvatar(
-        imageUrl: poster,
-        size: 64,
-        fallback: const Text('A'),
-      ),
-    ),
-  );
+  Widget avatar(String poster, {bool cache = true, bool hidden = false}) =>
+      ProviderScope(
+        overrides: [
+          mediaDiskCacheProvider.overrideWithValue(cache ? disk : null),
+          mediaHttpClientProvider.overrideWithValue(client),
+        ],
+        child: MaterialApp(
+          home: TickerMode(
+            enabled: !hidden,
+            child: PresetAgentAvatar(
+              imageUrl: poster,
+              size: 64,
+              fallback: const Text('A'),
+            ),
+          ),
+        ),
+      );
 
-  /// Whether [clip] is saved, or null while the cache is still busy. A
-  /// lookup joins one the widget has in flight for the same URL, which
-  /// finishes only when fake time pumps, so runAsync alone could wait on it
-  /// forever. The lookup is bounded instead.
   /// Reports [value] from every native avatar view, as the player does when
   /// its state changes.
   Future<void> report(String value) async {
@@ -123,6 +123,10 @@ class _ClipHarness {
     await tester.pump();
   }
 
+  /// Whether [clip] is saved, or null while the cache is still busy. A
+  /// lookup joins one the widget has in flight for the same URL, which
+  /// finishes only when fake time pumps, so runAsync alone could wait on it
+  /// forever. The lookup is bounded instead.
   Future<bool?> saved(String clip) => tester.runAsync<bool?>(
     () => disk
         .contains(clip)
@@ -153,9 +157,13 @@ class _ClipHarness {
 
   /// Shows [poster]'s avatar until it creates a native view and [until]
   /// holds, then removes it.
-  Future<void> open(String poster, {FutureOr<bool> Function()? until}) async {
+  Future<void> open(
+    String poster, {
+    FutureOr<bool> Function()? until,
+    bool hidden = false,
+  }) async {
     final views = urls.length;
-    await tester.pumpWidget(avatar(poster));
+    await tester.pumpWidget(avatar(poster, hidden: hidden));
     await settleUntil(
       () async => urls.length > views && (until == null || await until()),
     );
@@ -461,15 +469,16 @@ void main() {
     expect(clips.urls.last, endsWith('.mp4'));
     expect(clips.clipRequests, hasLength(1));
 
-    // A saved file the player can't open is removed, so the next open
-    // streams again.
+    // A saved file the player can't open is removed, and the same avatar
+    // streams the clip instead.
     clips.state = 'failed';
+    final views = clips.urls.length;
     await clips.open(
       _posterA,
-      until: () async => await clips.saved(_clipA) == false,
+      until: () async =>
+          clips.urls.length > views + 1 && await clips.saved(_clipA) == false,
     );
-    expect(clips.urls.last, startsWith('file://'));
-    expect(await clips.saved(_clipA), isFalse);
+    expect(clips.urls.sublist(views), [startsWith('file://'), _clipA]);
     clips.state = 'ready';
     await clips.open(_posterA);
     expect(clips.urls.last, _clipA);
@@ -500,8 +509,15 @@ void main() {
     expect(clips.clipRequests, isEmpty);
     expect(await clips.saved(_clipA), isFalse);
 
-    // A poster's query and fragment don't name a separate clip.
+    // Nor does one that is ready but hidden, like a portrait under another
+    // route or in a background tab.
     clips.state = 'ready';
+    await clips.open(_posterA, hidden: true);
+    expect(clips.urls.last, _clipA);
+    expect(clips.clipRequests, isEmpty);
+    expect(await clips.saved(_clipA), isFalse);
+
+    // A poster's query and fragment don't name a separate clip.
     await clips.open(
       '$_posterA?x#y',
       until: () async => await clips.saved(_clipA) == true,

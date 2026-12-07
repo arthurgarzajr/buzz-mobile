@@ -86,7 +86,9 @@ class PresetAgentAvatar extends HookConsumerWidget {
     // Not the previous lookup's file: it may be another character's, or from
     // a closed community's cache.
     final saved = useFuture(lookup, preserveState: false);
-    final clipFile = saved.data;
+    // A saved clip the player couldn't open streams instead, in this mount.
+    final brokenFile = useState<String?>(null);
+    final clipFile = saved.data?.path == brokenFile.value ? null : saved.data;
     final sourceKnown =
         lookup == null || saved.connectionState == ConnectionState.done;
     final lifecycle = useAppLifecycleState();
@@ -116,12 +118,18 @@ class PresetAgentAvatar extends HookConsumerWidget {
       artwork = IosAvatarVideo(
         key: ValueKey(source),
         url: source,
-        // A saved clip that fails to play streams on the next open.
+        // A saved clip that fails to play is dropped, and the clip streams.
         onFailed: clipFile == null
             ? null
-            : () => unawaited(clips?.remove(videoUrl)),
-        // A streamed clip is saved only once it plays, so an avatar scrolled
-        // past before its first frame downloads nothing extra.
+            : () {
+                unawaited(clips?.remove(videoUrl));
+                // The player reports failure while it builds.
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (context.mounted) brokenFile.value = clipFile.path;
+                });
+              },
+        // A streamed clip is saved only once its first frame is ready, so an
+        // avatar scrolled past or hidden before then downloads nothing extra.
         onReady: clipFile == null && saveClip
             ? () => unawaited(clips?.fill(videoUrl))
             : null,
