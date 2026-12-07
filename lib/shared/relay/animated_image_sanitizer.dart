@@ -1,26 +1,25 @@
-import 'dart:convert';
 import 'dart:typed_data';
 
 const _pngSignature = <int>[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const _allowedPngAncillaryChunks = {
-  'cHRM',
-  'gAMA',
-  'sBIT',
-  'sRGB',
-  'bKGD',
-  'hIST',
-  'tRNS',
-  'sPLT',
-  'acTL',
-  'fcTL',
-  'fdAT',
-};
-const _allowedWebpChunks = {'VP8 ', 'VP8L', 'VP8X', 'ALPH', 'ANIM', 'ANMF'};
 const _webpMetadataFlags = 0x20 | 0x08 | 0x04;
 // The relay accepts exactly one tEXt chunk with one of these keywords: the
 // manifest that Buzz agent and team snapshots (`.agent.png`, `.team.png`)
 // carry.
 const _pngSnapshotKeywords = ['buzz_agent_snapshot', 'buzz_team_snapshot'];
+
+// Chunk types, as their four ASCII bytes read big-endian.
+const _pngIend = 0x49454e44; // 'IEND'
+const _pngIccp = 0x69434350; // 'iCCP'
+const _pngExif = 0x65584966; // 'eXIf'
+const _pngText = 0x74455874; // 'tEXt'
+const _webpExif = 0x45584946; // 'EXIF'
+const _webpIccp = 0x49434350; // 'ICCP'
+const _webpVp8x = 0x56503858; // 'VP8X'
+const _webpAnmf = 0x414e4d46; // 'ANMF'
+const _webpAlph = 0x414c5048; // 'ALPH'
+const _webpVp8 = 0x56503820; // 'VP8 '
+const _webpVp8l = 0x5650384c; // 'VP8L'
+const _webpAnim = 0x414e494d; // 'ANIM'
 
 /// Remove metadata from an animated image without decoding its frames.
 ///
@@ -53,32 +52,116 @@ Uint8List sanitizeImageFileForUpload(Uint8List bytes, String mimeType) {
   };
 }
 
+/// Builds a scrubbed copy of [input] from kept input ranges.
+///
+/// Files can hold millions of tiny chunks, so the scrubbers must not allocate
+/// per chunk. While every kept range continues the previous one, the output is
+/// still a prefix of [input] and nothing is allocated. At the first gap or
+/// changed byte, one buffer the size of [input] is allocated (a scrub never
+/// grows its input) and later ranges are copied into it.
+class _Output {
+  _Output(this._input);
+
+  final Uint8List _input;
+  Uint8List? _buffer;
+  int _length = 0;
+
+  int get length => _length;
+
+  void keep(int start, int end) {
+    final buffer = _buffer;
+    if (buffer == null && start == _length) {
+      _length = end;
+      return;
+    }
+    final target = buffer ?? _materialize();
+    target.setRange(_length, _length + end - start, _input, start);
+    _length += end - start;
+  }
+
+  void writeByte(int value) {
+    final buffer = _buffer;
+    if (buffer == null && _length < _input.length && _input[_length] == value) {
+      _length += 1;
+      return;
+    }
+    (buffer ?? _materialize())[_length] = value;
+    _length += 1;
+  }
+
+  /// Rewrites a little-endian length field already in the output. A field
+  /// changes only when a later chunk was dropped, which can also happen at the
+  /// end of the input, where the output is still a prefix of it.
+  void patchUint32LittleEndian(int position, int value) {
+    if (_readUint32LittleEndian(_buffer ?? _input, position) == value) return;
+    final buffer = _buffer ?? _materialize();
+    buffer[position] = value & 0xff;
+    buffer[position + 1] = value >> 8 & 0xff;
+    buffer[position + 2] = value >> 16 & 0xff;
+    buffer[position + 3] = value >> 24 & 0xff;
+  }
+
+  /// Removes the GIF graphic control extensions written since [from]. That
+  /// region holds only 8-byte graphic controls and canonical 19-byte loop
+  /// extensions, so it can be compacted in place.
+  void dropGifGraphicControlsSince(int from) {
+    final buffer = _buffer ?? _materialize();
+    var read = from;
+    var write = from;
+    while (read < _length) {
+      final size = buffer[read + 1] == 0xf9 ? 8 : 19;
+      if (size == 19) {
+        for (var index = 0; index < size; index += 1) {
+          buffer[write + index] = buffer[read + index];
+        }
+        write += size;
+      }
+      read += size;
+    }
+    _length = write;
+  }
+
+  Uint8List result() {
+    final buffer = _buffer;
+    if (buffer == null) {
+      return _length == _input.length
+          ? _input
+          : Uint8List.sublistView(_input, 0, _length);
+    }
+    return Uint8List.sublistView(buffer, 0, _length);
+  }
+
+  Uint8List _materialize() {
+    final buffer = Uint8List(_input.length)..setRange(0, _length, _input);
+    _buffer = buffer;
+    return buffer;
+  }
+}
+
 Uint8List _scrubPng(Uint8List bytes, {bool keepSnapshotManifest = false}) {
   if (!_startsWith(bytes, _pngSignature)) {
     throw const FormatException('Invalid PNG signature');
   }
 
-  final output = BytesBuilder(copy: false)..add(_pngSignature);
+  final output = _Output(bytes)..keep(0, _pngSignature.length);
   var offset = _pngSignature.length;
-  var dropped = false;
   var keptSnapshotManifest = false;
   while (offset < bytes.length) {
     if (bytes.length - offset < 12) {
       throw const FormatException('Truncated PNG chunk');
     }
     final payloadLength = _readUint32BigEndian(bytes, offset);
-    final chunkLength = payloadLength + 12;
     if (payloadLength > bytes.length - offset - 12) {
       throw const FormatException('Invalid PNG chunk length');
     }
-    final typeStart = offset + 4;
-    final type = ascii.decode(bytes.sublist(typeStart, typeStart + 4));
-    if (type == 'iCCP') {
+    final chunkEnd = offset + payloadLength + 12;
+    final type = _readUint32BigEndian(bytes, offset + 4);
+    if (type == _pngIccp) {
       throw const FormatException(
         'Animated PNG ICC profile cannot be removed safely',
       );
     }
-    if (type == 'eXIf') {
+    if (type == _pngExif) {
       final orientation = _readExifOrientation(
         bytes,
         offset + 8,
@@ -90,29 +173,46 @@ Uint8List _scrubPng(Uint8List bytes, {bool keepSnapshotManifest = false}) {
         );
       }
     }
-    final isAncillary = bytes[typeStart] & 0x20 != 0;
+    final isAncillary = bytes[offset + 4] & 0x20 != 0;
     final isKeptSnapshotManifest =
         keepSnapshotManifest &&
         !keptSnapshotManifest &&
-        type == 'tEXt' &&
+        type == _pngText &&
         _isSnapshotManifest(bytes, offset + 8, payloadLength);
     if (!isAncillary ||
-        _allowedPngAncillaryChunks.contains(type) ||
+        _isAllowedPngAncillaryChunk(type) ||
         isKeptSnapshotManifest) {
-      output.add(Uint8List.sublistView(bytes, offset, offset + chunkLength));
+      output.keep(offset, chunkEnd);
       keptSnapshotManifest |= isKeptSnapshotManifest;
-    } else {
-      dropped = true;
     }
 
-    offset += chunkLength;
-    if (type == 'IEND') {
-      if (!dropped && offset == bytes.length) return bytes;
-      return output.takeBytes();
+    offset = chunkEnd;
+    if (type == _pngIend) {
+      return output.result();
     }
   }
 
   throw const FormatException('PNG is missing IEND');
+}
+
+/// The relay's allowlist of PNG ancillary chunks that only affect rendering.
+bool _isAllowedPngAncillaryChunk(int type) {
+  switch (type) {
+    case 0x6348524d: // 'cHRM'
+    case 0x67414d41: // 'gAMA'
+    case 0x73424954: // 'sBIT'
+    case 0x73524742: // 'sRGB'
+    case 0x624b4744: // 'bKGD'
+    case 0x68495354: // 'hIST'
+    case 0x74524e53: // 'tRNS'
+    case 0x73504c54: // 'sPLT'
+    case 0x6163544c: // 'acTL'
+    case 0x6663544c: // 'fcTL'
+    case 0x66644154: // 'fdAT'
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool _isSnapshotManifest(Uint8List bytes, int payloadStart, int length) {
@@ -139,23 +239,22 @@ Uint8List _scrubWebp(Uint8List bytes) {
     throw const FormatException('Invalid WebP container length');
   }
 
-  final chunks = BytesBuilder(copy: false);
+  final output = _Output(bytes)..keep(0, 12);
   var offset = 12;
-  var dropped = false;
   while (offset < inputEnd) {
     if (inputEnd - offset < 8) {
       throw const FormatException('Truncated WebP chunk');
     }
-    final type = ascii.decode(bytes.sublist(offset, offset + 4));
+    final type = _readUint32BigEndian(bytes, offset);
     final payloadLength = _readUint32LittleEndian(bytes, offset + 4);
     final payloadStart = offset + 8;
-    final paddedLength = payloadLength + (payloadLength.isOdd ? 1 : 0);
-    final chunkEnd = payloadStart + paddedLength;
+    final payloadEnd = payloadStart + payloadLength;
+    final chunkEnd = payloadEnd + (payloadLength.isOdd ? 1 : 0);
     if (chunkEnd > inputEnd) {
       throw const FormatException('Invalid WebP chunk length');
     }
 
-    if (type == 'EXIF') {
+    if (type == _webpExif) {
       final orientation = _readExifOrientation(
         bytes,
         payloadStart,
@@ -167,121 +266,78 @@ Uint8List _scrubWebp(Uint8List bytes) {
         );
       }
     }
-    if (type == 'ICCP') {
+    if (type == _webpIccp) {
       throw const FormatException(
         'Animated WebP ICC profile cannot be removed safely',
       );
     }
 
-    if (_allowedWebpChunks.contains(type)) {
-      if (type == 'VP8X') {
-        if (payloadLength == 0) {
-          throw const FormatException('Invalid VP8X chunk');
-        }
-        dropped |= bytes[payloadStart] & _webpMetadataFlags != 0;
-        final payload = BytesBuilder(copy: false)
-          ..addByte(bytes[payloadStart] & ~_webpMetadataFlags)
-          ..add(
-            Uint8List.sublistView(
-              bytes,
-              payloadStart + 1,
-              payloadStart + payloadLength,
-            ),
-          );
-        _addWebpChunk(chunks, type, payload.takeBytes());
-      } else if (type == 'ANMF') {
-        final frame = _scrubAnmfPayload(
-          Uint8List.sublistView(
-            bytes,
-            payloadStart,
-            payloadStart + payloadLength,
-          ),
-        );
-        // The frame scrub only drops chunks, so an unchanged length means an
-        // unchanged frame.
-        dropped |= frame.length != payloadLength;
-        _addWebpChunk(chunks, type, frame);
-      } else {
-        _addWebpChunk(
-          chunks,
-          type,
-          Uint8List.sublistView(
-            bytes,
-            payloadStart,
-            payloadStart + payloadLength,
-          ),
-        );
+    if (type == _webpVp8x) {
+      if (payloadLength == 0) {
+        throw const FormatException('Invalid VP8X chunk');
       }
-    } else {
-      dropped = true;
+      output
+        ..keep(offset, payloadStart)
+        ..writeByte(bytes[payloadStart] & ~_webpMetadataFlags)
+        ..keep(payloadStart + 1, chunkEnd);
+    } else if (type == _webpAnmf) {
+      _scrubAnmf(bytes, output, offset, payloadEnd);
+      // A valid frame's payload is always even (a 16-byte header plus padded
+      // chunks), so there is no pad byte to keep here.
+    } else if (type == _webpVp8 ||
+        type == _webpVp8l ||
+        type == _webpAlph ||
+        type == _webpAnim) {
+      output.keep(offset, chunkEnd);
     }
     offset = chunkEnd;
   }
 
-  if (!dropped && inputEnd == bytes.length) return bytes;
-  final chunkBytes = chunks.takeBytes();
-  final output = BytesBuilder(copy: false)
-    ..add(ascii.encode('RIFF'))
-    ..add(_uint32LittleEndian(chunkBytes.length + 4))
-    ..add(ascii.encode('WEBP'))
-    ..add(chunkBytes);
-  return output.takeBytes();
+  output.patchUint32LittleEndian(4, output.length - 8);
+  return output.result();
 }
 
-void _addWebpChunk(BytesBuilder output, String type, Uint8List payload) {
-  output
-    ..add(ascii.encode(type))
-    ..add(_uint32LittleEndian(payload.length))
-    ..add(payload);
-  if (payload.length.isOdd) output.addByte(0);
-}
-
-Uint8List _scrubAnmfPayload(Uint8List payload) {
+void _scrubAnmf(Uint8List bytes, _Output output, int chunkStart, int end) {
   const frameHeaderLength = 16;
-  if (payload.length < frameHeaderLength) {
+  final payloadStart = chunkStart + 8;
+  if (end - payloadStart < frameHeaderLength) {
     throw const FormatException('Invalid WebP animation frame');
   }
 
-  final output = BytesBuilder(copy: false)
-    ..add(Uint8List.sublistView(payload, 0, frameHeaderLength));
-  var offset = frameHeaderLength;
+  final chunkOutputStart = output.length;
+  output.keep(chunkStart, payloadStart + frameHeaderLength);
+  var offset = payloadStart + frameHeaderLength;
   var sawAlpha = false;
   var sawImage = false;
 
-  while (offset < payload.length) {
-    if (payload.length - offset < 8) {
+  while (offset < end) {
+    if (end - offset < 8) {
       throw const FormatException('Truncated WebP animation frame chunk');
     }
-    final chunkLength = _readUint32LittleEndian(payload, offset + 4);
-    final chunkStart = offset + 8;
-    final paddedLength = chunkLength + (chunkLength.isOdd ? 1 : 0);
-    final chunkEnd = chunkStart + paddedLength;
-    if (chunkEnd > payload.length) {
+    final chunkLength = _readUint32LittleEndian(bytes, offset + 4);
+    final chunkEnd = offset + 8 + chunkLength + (chunkLength.isOdd ? 1 : 0);
+    if (chunkEnd > end) {
       throw const FormatException('Invalid WebP animation frame chunk length');
     }
-    final chunkPayload = Uint8List.sublistView(
-      payload,
-      chunkStart,
-      chunkStart + chunkLength,
-    );
+    final type = _readUint32BigEndian(bytes, offset);
 
-    if (_matchesAscii(payload, offset, 'ALPH')) {
+    if (type == _webpAlph) {
       if (sawAlpha || sawImage) {
         throw const FormatException('Invalid WebP animation frame layout');
       }
-      _addWebpChunk(output, 'ALPH', chunkPayload);
+      output.keep(offset, chunkEnd);
       sawAlpha = true;
-    } else if (_matchesAscii(payload, offset, 'VP8 ')) {
+    } else if (type == _webpVp8) {
       if (sawImage) {
         throw const FormatException('Invalid WebP animation frame layout');
       }
-      _addWebpChunk(output, 'VP8 ', chunkPayload);
+      output.keep(offset, chunkEnd);
       sawImage = true;
-    } else if (_matchesAscii(payload, offset, 'VP8L')) {
+    } else if (type == _webpVp8l) {
       if (sawAlpha || sawImage) {
         throw const FormatException('Invalid WebP animation frame layout');
       }
-      _addWebpChunk(output, 'VP8L', chunkPayload);
+      output.keep(offset, chunkEnd);
       sawImage = true;
     }
 
@@ -291,7 +347,10 @@ Uint8List _scrubAnmfPayload(Uint8List payload) {
   if (!sawImage) {
     throw const FormatException('WebP animation frame is missing image data');
   }
-  return output.takeBytes();
+  output.patchUint32LittleEndian(
+    chunkOutputStart + 4,
+    output.length - chunkOutputStart - 8,
+  );
 }
 
 int? _readExifOrientation(
@@ -309,40 +368,43 @@ int? _readExifOrientation(
   }
   if (payloadEnd - tiffStart < 8) return null;
 
-  final endian = switch ((bytes[tiffStart], bytes[tiffStart + 1])) {
-    (0x49, 0x49) => Endian.little,
-    (0x4d, 0x4d) => Endian.big,
-    _ => null,
-  };
-  if (endian == null) return null;
-
-  int? readUint16(int offset) {
-    if (offset < tiffStart || offset + 2 > payloadEnd) return null;
-    return ByteData.sublistView(bytes, offset, offset + 2).getUint16(0, endian);
+  final bool littleEndian;
+  if (bytes[tiffStart] == 0x49 && bytes[tiffStart + 1] == 0x49) {
+    littleEndian = true;
+  } else if (bytes[tiffStart] == 0x4d && bytes[tiffStart + 1] == 0x4d) {
+    littleEndian = false;
+  } else {
+    return null;
   }
 
-  int? readUint32(int offset) {
-    if (offset < tiffStart || offset + 4 > payloadEnd) return null;
-    return ByteData.sublistView(bytes, offset, offset + 4).getUint32(0, endian);
-  }
-
-  if (readUint16(tiffStart + 2) != 42) return null;
-  final ifdOffset = readUint32(tiffStart + 4);
-  if (ifdOffset == null) return null;
-  final ifdStart = tiffStart + ifdOffset;
-  final entryCount = readUint16(ifdStart);
-  if (entryCount == null) return null;
+  if (_exifUint16(bytes, tiffStart + 2, littleEndian) != 42) return null;
+  final ifdStart = tiffStart + _exifUint32(bytes, tiffStart + 4, littleEndian);
+  if (ifdStart < tiffStart || ifdStart + 2 > payloadEnd) return null;
+  final entryCount = _exifUint16(bytes, ifdStart, littleEndian);
 
   final entriesStart = ifdStart + 2;
   for (var index = 0; index < entryCount; index += 1) {
     final entryStart = entriesStart + index * 12;
-    if (readUint16(entryStart) == 0x0112 &&
-        readUint16(entryStart + 2) == 3 &&
-        readUint32(entryStart + 4) == 1) {
-      return readUint16(entryStart + 8);
+    if (entryStart + 12 > payloadEnd) return null;
+    if (_exifUint16(bytes, entryStart, littleEndian) == 0x0112 &&
+        _exifUint16(bytes, entryStart + 2, littleEndian) == 3 &&
+        _exifUint32(bytes, entryStart + 4, littleEndian) == 1) {
+      return _exifUint16(bytes, entryStart + 8, littleEndian);
     }
   }
   return null;
+}
+
+int _exifUint16(Uint8List bytes, int offset, bool littleEndian) {
+  return littleEndian
+      ? bytes[offset] | bytes[offset + 1] << 8
+      : bytes[offset] << 8 | bytes[offset + 1];
+}
+
+int _exifUint32(Uint8List bytes, int offset, bool littleEndian) {
+  return littleEndian
+      ? _readUint32LittleEndian(bytes, offset)
+      : _readUint32BigEndian(bytes, offset);
 }
 
 Uint8List _scrubGif(Uint8List bytes) {
@@ -362,9 +424,11 @@ Uint8List _scrubGif(Uint8List bytes) {
     }
   }
 
-  final segments = <Uint8List?>[Uint8List.sublistView(bytes, 0, offset)];
-  final pendingGraphicControls = <int>[];
-  var dropped = false;
+  final output = _Output(bytes)..keep(0, offset);
+  // Graphic controls written since this point still wait for their image.
+  // Only they and loop extensions are written between images.
+  var pendingFrom = output.length;
+  var hasPendingGraphicControl = false;
 
   while (offset < bytes.length) {
     switch (bytes[offset]) {
@@ -385,8 +449,9 @@ Uint8List _scrubGif(Uint8List bytes) {
           throw const FormatException('Missing GIF LZW code size');
         }
         offset = _gifSubBlocksEnd(bytes, offset + 1);
-        segments.add(Uint8List.sublistView(bytes, start, offset));
-        pendingGraphicControls.clear();
+        output.keep(start, offset);
+        pendingFrom = output.length;
+        hasPendingGraphicControl = false;
       case 0x21:
         final start = offset;
         if (bytes.length - offset < 2) {
@@ -402,8 +467,8 @@ Uint8List _scrubGif(Uint8List bytes) {
               throw const FormatException('Invalid GIF graphic control');
             }
             offset += 6;
-            segments.add(Uint8List.sublistView(bytes, start, offset));
-            pendingGraphicControls.add(segments.length - 1);
+            output.keep(start, offset);
+            hasPendingGraphicControl = true;
           case 0xff:
             if (bytes.length - offset < 12 || bytes[offset] != 11) {
               throw const FormatException('Invalid GIF application extension');
@@ -419,32 +484,23 @@ Uint8List _scrubGif(Uint8List bytes) {
                   bytes[dataStart + 1] != 1) {
                 throw const FormatException('Invalid GIF loop extension');
               }
-              segments
-                ..add(Uint8List.sublistView(bytes, start, dataStart + 4))
-                ..add(Uint8List(1));
-              dropped |= offset != dataStart + 5;
-            } else {
-              dropped = true;
+              output
+                ..keep(start, dataStart + 4)
+                ..writeByte(0);
             }
           case 0x01:
             offset = _gifSubBlocksEnd(bytes, offset);
-            for (final segmentIndex in pendingGraphicControls) {
-              segments[segmentIndex] = null;
+            if (hasPendingGraphicControl) {
+              output.dropGifGraphicControlsSince(pendingFrom);
             }
-            pendingGraphicControls.clear();
-            dropped = true;
+            pendingFrom = output.length;
+            hasPendingGraphicControl = false;
           default:
             offset = _gifSubBlocksEnd(bytes, offset);
-            dropped = true;
         }
       case 0x3b:
-        if (!dropped && offset + 1 == bytes.length) return bytes;
-        segments.add(Uint8List.sublistView(bytes, offset, offset + 1));
-        final output = BytesBuilder(copy: false);
-        for (final segment in segments) {
-          if (segment != null) output.add(segment);
-        }
-        return output.takeBytes();
+        output.keep(offset, offset + 1);
+        return output.result();
       default:
         throw const FormatException('Invalid GIF block');
     }
@@ -475,26 +531,23 @@ bool _startsWith(Uint8List bytes, List<int> prefix) {
 }
 
 bool _matchesAscii(Uint8List bytes, int offset, String value) {
-  final expected = ascii.encode(value);
-  if (bytes.length - offset < expected.length) return false;
-  for (var index = 0; index < expected.length; index += 1) {
-    if (bytes[offset + index] != expected[index]) return false;
+  if (bytes.length - offset < value.length) return false;
+  for (var index = 0; index < value.length; index += 1) {
+    if (bytes[offset + index] != value.codeUnitAt(index)) return false;
   }
   return true;
 }
 
 int _readUint32BigEndian(Uint8List bytes, int offset) {
-  return ByteData.sublistView(bytes, offset, offset + 4).getUint32(0);
+  return bytes[offset] << 24 |
+      bytes[offset + 1] << 16 |
+      bytes[offset + 2] << 8 |
+      bytes[offset + 3];
 }
 
 int _readUint32LittleEndian(Uint8List bytes, int offset) {
-  return ByteData.sublistView(
-    bytes,
-    offset,
-    offset + 4,
-  ).getUint32(0, Endian.little);
-}
-
-Uint8List _uint32LittleEndian(int value) {
-  return Uint8List(4)..buffer.asByteData().setUint32(0, value, Endian.little);
+  return bytes[offset] |
+      bytes[offset + 1] << 8 |
+      bytes[offset + 2] << 16 |
+      bytes[offset + 3] << 24;
 }
