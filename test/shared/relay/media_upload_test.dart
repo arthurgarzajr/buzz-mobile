@@ -1226,6 +1226,47 @@ void main() {
       ]);
     });
 
+    test('scrubs image metadata from images attached as files', () async {
+      final previousPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = previousPlatform;
+      });
+      final scrubbed = Uint8List.fromList([..._pngBytes, 0x01]);
+      String? sanitizedMimeType;
+      http.Request? capturedRequest;
+      final service = MediaUploadService(
+        baseUrl: 'https://relay.example',
+        nsec: nostr.Keys.generate().nsec,
+        httpClient: http_testing.MockClient((request) async {
+          capturedRequest = request;
+          return http.Response(
+            jsonEncode({
+              'url': 'https://relay.example/media/screenshot.png',
+              'sha256': crypto.sha256.convert(request.bodyBytes).toString(),
+              'size': request.bodyBytes.length,
+              'type': 'image/png',
+              'uploaded': 1,
+            }),
+            HttpStatus.ok,
+          );
+        }),
+        pickGalleryVideo: () async => null,
+        pickGalleryImage: () async => null,
+        sanitizeImageBytes: (bytes, mimeType) async {
+          sanitizedMimeType = mimeType;
+          return scrubbed;
+        },
+      );
+
+      await service.uploadFile(
+        XFile.fromData(_pngBytes, name: 'Screenshot.png'),
+      );
+
+      expect(sanitizedMimeType, 'image/png');
+      expect(capturedRequest!.bodyBytes, scrubbed);
+    });
+
     test(
       'hashes in bounded worker chunks without copying the payload',
       () async {

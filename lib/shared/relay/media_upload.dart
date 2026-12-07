@@ -513,7 +513,13 @@ class MediaUploadService {
         'File is too large (${(length / 1024 / 1024).toStringAsFixed(0)}MB). Maximum is 100MB.',
       );
     }
-    final bytes = await pickedFile.readAsBytes();
+    var bytes = await pickedFile.readAsBytes();
+    // The relay validates a recognized image as an image even on this generic
+    // path, so an image picked as a file (for example an Android screenshot,
+    // which carries an eXIf chunk) needs the same metadata scrub as Photos.
+    if (_tryDetectImageMimeType(bytes) case final imageMimeType?) {
+      bytes = await _sanitizeImageBytesIfNeeded(bytes, imageMimeType);
+    }
     _throwIfCancelled(cancellationToken);
     final descriptor = await _uploadPreparedBytes(
       bytes,
