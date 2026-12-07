@@ -1369,6 +1369,19 @@ void main() {
         expect(uploadedBodies, isEmpty);
       });
 
+      test('strips mDCV and cLLI from a PNG without cICP', () async {
+        final clean = png([ihdr, idat, iend]);
+        final tagged = png([
+          ihdr,
+          _testPngChunk('mDCV', List.filled(24, 1)),
+          _testPngChunk('cLLI', List.filled(8, 1)),
+          idat,
+          iend,
+        ]);
+
+        expect(await upload(tagged, 'mastering.png'), clean);
+      });
+
       test('refuses a PNG with a cICP color space before uploading', () async {
         await expectLater(
           service.uploadFile(

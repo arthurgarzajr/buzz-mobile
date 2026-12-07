@@ -65,6 +65,16 @@ void main() {
     );
   });
 
+  test('strips an APNG cICP color space, as uploads do today', () {
+    expect(
+      sanitizeAnimatedImageForUpload(
+        Uint8List.fromList(_animatedPng(metadata: false, colorSpace: true)),
+        'image/png',
+      ),
+      _animatedPng(metadata: false),
+    );
+  });
+
   test('strips animated WebP metadata and clears metadata flags', () {
     final clean = _animatedWebp(metadata: false);
     final dirty = _animatedWebp(metadata: true)
@@ -427,6 +437,7 @@ List<int> _animatedPng({
   int? orientation,
   Endian orientationEndian = Endian.little,
   bool iccProfile = false,
+  bool colorSpace = false,
 }) {
   return [
     0x89,
@@ -440,6 +451,7 @@ List<int> _animatedPng({
     ..._pngChunk('IHDR', List.filled(13, 0)),
     ..._pngChunk('acTL', [0, 0, 0, 2, 0, 0, 0, 0]),
     if (iccProfile) ..._pngChunk('iCCP', utf8.encode('profile')),
+    if (colorSpace) ..._pngChunk('cICP', [9, 16, 0, 1]),
     if (orientation != null)
       ..._pngChunk(
         'eXIf',

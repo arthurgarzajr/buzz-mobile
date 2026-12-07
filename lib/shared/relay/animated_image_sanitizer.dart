@@ -47,7 +47,11 @@ Uint8List sanitizeAnimatedImageForUpload(Uint8List bytes, String mimeType) {
 Uint8List sanitizeImageFileForUpload(Uint8List bytes, String mimeType) {
   return switch (mimeType) {
     'image/gif' => _scrubGif(bytes),
-    'image/png' => _scrubPng(bytes, keepSnapshotManifest: true),
+    'image/png' => _scrubPng(
+      bytes,
+      keepSnapshotManifest: true,
+      rejectColorSpace: true,
+    ),
     'image/webp' => _scrubWebp(bytes),
     _ => bytes,
   };
@@ -139,7 +143,11 @@ class _Output {
   }
 }
 
-Uint8List _scrubPng(Uint8List bytes, {bool keepSnapshotManifest = false}) {
+Uint8List _scrubPng(
+  Uint8List bytes, {
+  bool keepSnapshotManifest = false,
+  bool rejectColorSpace = false,
+}) {
   if (!_startsWith(bytes, _pngSignature)) {
     throw const FormatException('Invalid PNG signature');
   }
@@ -162,7 +170,7 @@ Uint8List _scrubPng(Uint8List bytes, {bool keepSnapshotManifest = false}) {
         'Animated PNG ICC profile cannot be removed safely',
       );
     }
-    if (type == _pngCicp) {
+    if (rejectColorSpace && type == _pngCicp) {
       throw const FormatException(
         'PNG color space (cICP) cannot be removed safely',
       );
