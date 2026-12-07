@@ -91,9 +91,9 @@ class PresetAgentAvatar extends HookConsumerWidget {
     final fallingBack =
         brokenFile.value != null && saved.data?.path == brokenFile.value;
     final clipFile = fallingBack ? null : saved.data;
-    // The file whose fallback stream has been shown. A hidden portrait waits
-    // to stream, since the player starts loading as soon as it exists; once
-    // shown, the stream stays across visibility changes.
+    // The file whose fallback stream has been shown. A portrait that isn't
+    // playing (hidden, or the app inactive) waits to stream, since the player
+    // starts loading as soon as it exists; once shown, the stream stays.
     final streamedFor = useRef<String?>(null);
     final sourceKnown =
         lookup == null || saved.connectionState == ConnectionState.done;
@@ -121,7 +121,7 @@ class PresetAgentAvatar extends HookConsumerWidget {
       artwork = posterImage;
     } else if (isIos &&
         fallingBack &&
-        !showNativeVideo &&
+        !playing &&
         streamedFor.value != brokenFile.value) {
       artwork = posterImage;
     } else if (isIos) {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:buzz/shared/widgets/dm_header_portrait.dart';
+import 'package:buzz/shared/widgets/ios_avatar_video.dart';
 import 'package:buzz/shared/relay/media_disk_cache.dart';
 import 'package:buzz/shared/relay/media_image.dart';
 import 'package:buzz/shared/widgets/preset_agent_avatar.dart';
@@ -503,6 +504,31 @@ void main() {
     await tester.pumpWidget(clips.avatar(_posterA, hidden: true));
     await clips.rounds();
     expect(clips.urls.sublist(hiddenViews), [startsWith('file://'), _clipA]);
+    expect(find.byType(IosAvatarVideo), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await clips.rounds();
+
+    // Nor does one whose file fails while the app is inactive, as under
+    // Control Center, until it resumes.
+    clips.state = 'ready';
+    await clips.open(
+      _posterA,
+      until: () async => await clips.saved(_clipA) == true,
+    );
+    clips.state = 'failed';
+    final inactiveViews = clips.urls.length;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pumpWidget(clips.avatar(_posterA));
+    await clips.settleUntil(
+      () async =>
+          clips.urls.length > inactiveViews &&
+          await clips.saved(_clipA) == false,
+    );
+    await clips.rounds();
+    expect(clips.urls.sublist(inactiveViews), [startsWith('file://')]);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await clips.settleUntil(() => clips.urls.length > inactiveViews + 1);
+    expect(clips.urls.last, _clipA);
     await clips.close();
   });
 
