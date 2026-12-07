@@ -153,6 +153,22 @@ void main() {
     );
   });
 
+  test('returns clean images as the same buffer, without a copy', () {
+    final cases = {
+      'image/png': _animatedPng(metadata: false),
+      'image/webp': _animatedWebp(metadata: false),
+      'image/gif': _minimalGif(),
+    };
+    for (final MapEntry(key: mimeType, value: bytes) in cases.entries) {
+      final input = Uint8List.fromList(bytes);
+      expect(
+        identical(sanitizeImageFileForUpload(input, mimeType), input),
+        isTrue,
+        reason: mimeType,
+      );
+    }
+  });
+
   test('canonicalizes GIF loop extensions with hidden sub-blocks', () {
     final clean = _minimalGif();
     final cleanLoop = _gifLoopExtension();

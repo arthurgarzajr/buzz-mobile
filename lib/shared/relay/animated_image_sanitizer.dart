@@ -17,6 +17,10 @@ const _allowedPngAncillaryChunks = {
 };
 const _allowedWebpChunks = {'VP8 ', 'VP8L', 'VP8X', 'ALPH', 'ANIM', 'ANMF'};
 const _webpMetadataFlags = 0x20 | 0x08 | 0x04;
+// The relay accepts exactly one tEXt chunk with one of these keywords: the
+// manifest that Buzz agent and team snapshots (`.agent.png`, `.team.png`)
+// carry.
+const _pngSnapshotKeywords = ['buzz_agent_snapshot', 'buzz_team_snapshot'];
 
 /// Remove metadata from an animated image without decoding its frames.
 ///
@@ -32,13 +36,32 @@ Uint8List sanitizeAnimatedImageForUpload(Uint8List bytes, String mimeType) {
   };
 }
 
-Uint8List _scrubPng(Uint8List bytes) {
+/// Remove relay-forbidden metadata from an image attached as a file, keeping
+/// its encoded format and pixel data.
+///
+/// Returns [bytes] itself when nothing needs removing. A PNG keeps its first
+/// Buzz snapshot manifest. Metadata that changes how the image displays (an
+/// ICC profile, or an EXIF orientation other than 1) can't be removed without
+/// re-rendering, so it throws a [FormatException]. JPEG and other types are
+/// returned as they are.
+Uint8List sanitizeImageFileForUpload(Uint8List bytes, String mimeType) {
+  return switch (mimeType) {
+    'image/gif' => _scrubGif(bytes),
+    'image/png' => _scrubPng(bytes, keepSnapshotManifest: true),
+    'image/webp' => _scrubWebp(bytes),
+    _ => bytes,
+  };
+}
+
+Uint8List _scrubPng(Uint8List bytes, {bool keepSnapshotManifest = false}) {
   if (!_startsWith(bytes, _pngSignature)) {
     throw const FormatException('Invalid PNG signature');
   }
 
   final output = BytesBuilder(copy: false)..add(_pngSignature);
   var offset = _pngSignature.length;
+  var dropped = false;
+  var keptSnapshotManifest = false;
   while (offset < bytes.length) {
     if (bytes.length - offset < 12) {
       throw const FormatException('Truncated PNG chunk');
@@ -68,17 +91,39 @@ Uint8List _scrubPng(Uint8List bytes) {
       }
     }
     final isAncillary = bytes[typeStart] & 0x20 != 0;
-    if (!isAncillary || _allowedPngAncillaryChunks.contains(type)) {
+    final isKeptSnapshotManifest =
+        keepSnapshotManifest &&
+        !keptSnapshotManifest &&
+        type == 'tEXt' &&
+        _isSnapshotManifest(bytes, offset + 8, payloadLength);
+    if (!isAncillary ||
+        _allowedPngAncillaryChunks.contains(type) ||
+        isKeptSnapshotManifest) {
       output.add(Uint8List.sublistView(bytes, offset, offset + chunkLength));
+      keptSnapshotManifest |= isKeptSnapshotManifest;
+    } else {
+      dropped = true;
     }
 
     offset += chunkLength;
     if (type == 'IEND') {
+      if (!dropped && offset == bytes.length) return bytes;
       return output.takeBytes();
     }
   }
 
   throw const FormatException('PNG is missing IEND');
+}
+
+bool _isSnapshotManifest(Uint8List bytes, int payloadStart, int length) {
+  for (final keyword in _pngSnapshotKeywords) {
+    if (length > keyword.length &&
+        _matchesAscii(bytes, payloadStart, keyword) &&
+        bytes[payloadStart + keyword.length] == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 Uint8List _scrubWebp(Uint8List bytes) {
@@ -96,6 +141,7 @@ Uint8List _scrubWebp(Uint8List bytes) {
 
   final chunks = BytesBuilder(copy: false);
   var offset = 12;
+  var dropped = false;
   while (offset < inputEnd) {
     if (inputEnd - offset < 8) {
       throw const FormatException('Truncated WebP chunk');
@@ -132,6 +178,7 @@ Uint8List _scrubWebp(Uint8List bytes) {
         if (payloadLength == 0) {
           throw const FormatException('Invalid VP8X chunk');
         }
+        dropped |= bytes[payloadStart] & _webpMetadataFlags != 0;
         final payload = BytesBuilder(copy: false)
           ..addByte(bytes[payloadStart] & ~_webpMetadataFlags)
           ..add(
@@ -143,17 +190,17 @@ Uint8List _scrubWebp(Uint8List bytes) {
           );
         _addWebpChunk(chunks, type, payload.takeBytes());
       } else if (type == 'ANMF') {
-        _addWebpChunk(
-          chunks,
-          type,
-          _scrubAnmfPayload(
-            Uint8List.sublistView(
-              bytes,
-              payloadStart,
-              payloadStart + payloadLength,
-            ),
+        final frame = _scrubAnmfPayload(
+          Uint8List.sublistView(
+            bytes,
+            payloadStart,
+            payloadStart + payloadLength,
           ),
         );
+        // The frame scrub only drops chunks, so an unchanged length means an
+        // unchanged frame.
+        dropped |= frame.length != payloadLength;
+        _addWebpChunk(chunks, type, frame);
       } else {
         _addWebpChunk(
           chunks,
@@ -165,10 +212,13 @@ Uint8List _scrubWebp(Uint8List bytes) {
           ),
         );
       }
+    } else {
+      dropped = true;
     }
     offset = chunkEnd;
   }
 
+  if (!dropped && inputEnd == bytes.length) return bytes;
   final chunkBytes = chunks.takeBytes();
   final output = BytesBuilder(copy: false)
     ..add(ascii.encode('RIFF'))
@@ -314,6 +364,7 @@ Uint8List _scrubGif(Uint8List bytes) {
 
   final segments = <Uint8List?>[Uint8List.sublistView(bytes, 0, offset)];
   final pendingGraphicControls = <int>[];
+  var dropped = false;
 
   while (offset < bytes.length) {
     switch (bytes[offset]) {
@@ -371,6 +422,9 @@ Uint8List _scrubGif(Uint8List bytes) {
               segments
                 ..add(Uint8List.sublistView(bytes, start, dataStart + 4))
                 ..add(Uint8List(1));
+              dropped |= offset != dataStart + 5;
+            } else {
+              dropped = true;
             }
           case 0x01:
             offset = _gifSubBlocksEnd(bytes, offset);
@@ -378,10 +432,13 @@ Uint8List _scrubGif(Uint8List bytes) {
               segments[segmentIndex] = null;
             }
             pendingGraphicControls.clear();
+            dropped = true;
           default:
             offset = _gifSubBlocksEnd(bytes, offset);
+            dropped = true;
         }
       case 0x3b:
+        if (!dropped && offset + 1 == bytes.length) return bytes;
         segments.add(Uint8List.sublistView(bytes, offset, offset + 1));
         final output = BytesBuilder(copy: false);
         for (final segment in segments) {

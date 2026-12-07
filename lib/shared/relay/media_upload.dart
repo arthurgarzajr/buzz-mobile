@@ -516,9 +516,15 @@ class MediaUploadService {
     var bytes = await pickedFile.readAsBytes();
     // The relay validates a recognized image as an image even on this generic
     // path, so an image picked as a file (for example an Android screenshot,
-    // which carries an eXIf chunk) needs the same metadata scrub as Photos.
+    // which carries an eXIf chunk) must have its forbidden metadata removed.
+    // Unlike Photos, this never re-encodes: the file keeps its format and,
+    // when it is already clean, its exact bytes.
     if (_tryDetectImageMimeType(bytes) case final imageMimeType?) {
-      bytes = await _sanitizeImageBytesIfNeeded(bytes, imageMimeType);
+      try {
+        bytes = sanitizeImageFileForUpload(bytes, imageMimeType);
+      } on FormatException {
+        throw Exception('failed to sanitize image for upload');
+      }
     }
     _throwIfCancelled(cancellationToken);
     final descriptor = await _uploadPreparedBytes(
