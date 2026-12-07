@@ -480,8 +480,29 @@ void main() {
     );
     expect(clips.urls.sublist(views), [startsWith('file://'), _clipA]);
     clips.state = 'ready';
-    await clips.open(_posterA);
+    await clips.open(
+      _posterA,
+      until: () async => await clips.saved(_clipA) == true,
+    );
     expect(clips.urls.last, _clipA);
+
+    // A hidden avatar whose saved file fails waits for the poster to show
+    // before it streams, then keeps the stream once hidden again.
+    clips.state = 'failed';
+    final hiddenViews = clips.urls.length;
+    await tester.pumpWidget(clips.avatar(_posterA, hidden: true));
+    await clips.settleUntil(
+      () async =>
+          clips.urls.length > hiddenViews && await clips.saved(_clipA) == false,
+    );
+    await clips.rounds();
+    expect(clips.urls.sublist(hiddenViews), [startsWith('file://')]);
+    await tester.pumpWidget(clips.avatar(_posterA));
+    await clips.settleUntil(() => clips.urls.length > hiddenViews + 1);
+    expect(clips.urls.last, _clipA);
+    await tester.pumpWidget(clips.avatar(_posterA, hidden: true));
+    await clips.rounds();
+    expect(clips.urls.sublist(hiddenViews), [startsWith('file://'), _clipA]);
     await clips.close();
   });
 
