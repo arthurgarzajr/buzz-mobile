@@ -48,7 +48,14 @@ class _ComposerDockFrame extends HookWidget {
       }
       return null;
     }, [expandDock, reducedMotion]);
-    const compactVerticalOffset = Grid.twelve + Grid.quarter;
+    // The compact composer settles part of the way into the bottom safe
+    // area. On iOS that is the home indicator's empty band; on Android it is
+    // the navigation bar (buttons or a gesture handle), so there the composer
+    // drops only through its own gutter and stays clear of it.
+    final compactVerticalOffset =
+        defaultTargetPlatform == TargetPlatform.android
+        ? Grid.xxs
+        : Grid.twelve + Grid.quarter;
     final visibleBottomGutter = math.max(
       Grid.twelve,
       MediaQuery.viewPaddingOf(context).bottom +
