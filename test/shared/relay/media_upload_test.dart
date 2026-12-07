@@ -1368,6 +1368,25 @@ void main() {
         expect(sanitizerCalls, isEmpty);
         expect(uploadedBodies, isEmpty);
       });
+
+      test('refuses a PNG with a cICP color space before uploading', () async {
+        await expectLater(
+          service.uploadFile(
+            XFile.fromData(
+              png([
+                ihdr,
+                _testPngChunk('cICP', [9, 16, 0, 1]),
+                idat,
+                iend,
+              ]),
+              name: 'hdr.png',
+            ),
+          ),
+          throwsA(isA<Exception>()),
+        );
+        expect(sanitizerCalls, isEmpty);
+        expect(uploadedBodies, isEmpty);
+      });
     });
 
     test(

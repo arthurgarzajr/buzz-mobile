@@ -10,6 +10,7 @@ const _pngSnapshotKeywords = ['buzz_agent_snapshot', 'buzz_team_snapshot'];
 // Chunk types, as their four ASCII bytes read big-endian.
 const _pngIend = 0x49454e44; // 'IEND'
 const _pngIccp = 0x69434350; // 'iCCP'
+const _pngCicp = 0x63494350; // 'cICP'
 const _pngExif = 0x65584966; // 'eXIf'
 const _pngText = 0x74455874; // 'tEXt'
 const _webpExif = 0x45584946; // 'EXIF'
@@ -40,9 +41,9 @@ Uint8List sanitizeAnimatedImageForUpload(Uint8List bytes, String mimeType) {
 ///
 /// Returns [bytes] itself when nothing needs removing. A PNG keeps its first
 /// Buzz snapshot manifest. Metadata that changes how the image displays (an
-/// ICC profile, or an EXIF orientation other than 1) can't be removed without
-/// re-rendering, so it throws a [FormatException]. JPEG and other types are
-/// returned as they are.
+/// ICC profile, a PNG cICP color space, or an EXIF orientation other than 1)
+/// can't be removed without re-rendering, so it throws a [FormatException].
+/// JPEG and other types are returned as they are.
 Uint8List sanitizeImageFileForUpload(Uint8List bytes, String mimeType) {
   return switch (mimeType) {
     'image/gif' => _scrubGif(bytes),
@@ -159,6 +160,11 @@ Uint8List _scrubPng(Uint8List bytes, {bool keepSnapshotManifest = false}) {
     if (type == _pngIccp) {
       throw const FormatException(
         'Animated PNG ICC profile cannot be removed safely',
+      );
+    }
+    if (type == _pngCicp) {
+      throw const FormatException(
+        'PNG color space (cICP) cannot be removed safely',
       );
     }
     if (type == _pngExif) {
